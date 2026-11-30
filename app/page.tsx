@@ -72,13 +72,21 @@ import { ExerciseNoteRecord, loadExerciseNotes, saveExerciseNote } from '@/lib/e
 import { getTodayWeekKey, loadWeeklyPlan } from '@/lib/weekly-planner';
 import { WeeklyPlanModal } from '@/components/WeeklyPlanModal';
 import {
-  computeProgressiveOverload,
   EffortRating,
   ExerciseProgressRecord,
   loadProgressionHistory,
   recordSingleExerciseCompletion,
   recordWorkoutCompletion
 } from '@/lib/progressive-overload-engine';
+import {
+  computeLiveElapsedSeconds,
+  computeRestRemainingSeconds,
+  formatLiveDuration,
+  LIVE_SESSION_CHANGED_EVENT,
+  loadActiveLiveSession,
+  PersistedLiveWorkoutSession,
+} from '@/lib/live-workout-storage';
+import { ProgressionAdviceModal } from '@/components/ProgressionAdviceModal';
 import { StrengthRoutine, WorkoutExerciseBlock, GarminAccountStatus } from '@/lib/types';
 import { parseHevyCSV, ParsedHevyWorkout } from '@/lib/hevy-csv-parser';
 import { decodeCompactRoutine, encodeRoutineToShareUrl } from '@/lib/share-utils';
@@ -139,9 +147,12 @@ export default function WorkoutStudioPage() {
   const [exerciseEffortMap, setExerciseEffortMap] = useState<Record<string, EffortRating>>({});
   const [exerciseRecordMap, setExerciseRecordMap] = useState<Record<string, ExerciseProgressRecord>>({});
   const [isWeeklyPlanOpen, setIsWeeklyPlanOpen] = useState(false);
+  const [isProgressionModalOpen, setIsProgressionModalOpen] = useState(false);
   const [todayPlannedRoutine, setTodayPlannedRoutine] = useState<StrengthRoutine | null>(null);
   const [exerciseNotesMap, setExerciseNotesMap] = useState<Record<string, ExerciseNoteRecord>>({});
   const [openNoteBlockId, setOpenNoteBlockId] = useState<string | null>(null);
+  const [activeLiveSession, setActiveLiveSession] = useState<PersistedLiveWorkoutSession | null>(null);
+  const [liveBannerNowMs, setLiveBannerNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
     const history = loadProgressionHistory();
@@ -156,7 +167,32 @@ export default function WorkoutStudioPage() {
     const plan = loadWeeklyPlan();
     const todayPlan = plan[getTodayWeekKey()];
     if (todayPlan) setTodayPlannedRoutine(todayPlan);
+
+    const syncLiveSession = () => {
+      setActiveLiveSession(loadActiveLiveSession());
+      setLiveBannerNowMs(Date.now());
+    };
+    syncLiveSession();
+    window.addEventListener(LIVE_SESSION_CHANGED_EVENT, syncLiveSession);
+    window.addEventListener('storage', syncLiveSession);
+    return () => {
+      window.removeEventListener(LIVE_SESSION_CHANGED_EVENT, syncLiveSession);
+      window.removeEventListener('storage', syncLiveSession);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!activeLiveSession?.isSessionActive) return;
+    if (activeLiveSession.isPaused && !activeLiveSession.restEndsAtMs) return;
+    const interval = setInterval(() => {
+      setLiveBannerNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [
+    activeLiveSession?.isSessionActive,
+    activeLiveSession?.isPaused,
+    activeLiveSession?.restEndsAtMs,
+  ]);
 
   // Selector modal de ejercicios
   const [isSelectorOpen, setIsSelectorOpen] = useState(false);
@@ -591,26 +627,6 @@ export default function WorkoutStudioPage() {
     setStatusMessage({
       type: 'success',
       text: `"${item.catalogExercise.name}" añadido a tu sesión (${item.recommendedSets}×${item.defaultRepsNumber} reps · ${item.recommendedRestSeconds}s descanso).`
-    });
-  };
-
-  const handleApplyProgressiveOverload = (fallbackEffort: EffortRating = 'optimal') => {
-    if (routine.blocks.length === 0) return;
-    const { updatedRoutine, changes } = computeProgressiveOverload(routine, fallbackEffort);
-    setRoutine(updatedRoutine);
-
-    const preview = changes
-      .slice(0, 2)
-      .map(c => `${c.exerciseName}: ${c.summary}`)
-      .join(' | ');
-    const extraCount = changes.length > 2 ? ` (+${changes.length - 2} más)` : '';
-
-    setStatusMessage({
-      type: 'success',
-      text:
-        changes.length > 0
-          ? `Sobrecarga progresiva aplicada (${changes.length} ejercicios): ${preview}${extraCount}`
-          : 'Rutina revisada: las cargas actuales se mantienen para consolidar técnica.'
     });
   };
 
@@ -1485,6 +1501,20 @@ export default function WorkoutStudioPage() {
               <Play className={`w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 ${currentMainTab === 'live' ? 'text-emerald-600' : ''}`} />
               <span className="sm:hidden">En Vivo</span>
               <span className="hidden sm:inline">Entreno en Vivo</span>
+              {activeLiveSession?.isSessionActive && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-bold tabular-nums">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full bg-emerald-500 ${
+                      activeLiveSession.isPaused ? '' : 'animate-pulse'
+                    }`}
+                  />
+                  <span>
+                    {formatLiveDuration(
+                      computeLiveElapsedSeconds(activeLiveSession, liveBannerNowMs)
+                    )}
+                  </span>
+                </span>
+              )}
             </button>
 
             <button
@@ -1530,6 +1560,63 @@ export default function WorkoutStudioPage() {
 
       {/* Contenido Principal */}
       <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-8 space-y-6">
+        {/* Barra Persistente de Entreno en Vivo al navegar por otras secciones */}
+        {activeLiveSession?.isSessionActive && currentMainTab !== 'live' && (() => {
+          const liveElapsed = computeLiveElapsedSeconds(activeLiveSession, liveBannerNowMs);
+          const restRem = computeRestRemainingSeconds(activeLiveSession, liveBannerNowMs);
+          const doneSets = activeLiveSession.liveExercises.reduce(
+            (acc, ex) => acc + ex.sets.filter((s) => s.completed).length,
+            0
+          );
+          const totalLiveSets = activeLiveSession.liveExercises.reduce(
+            (acc, ex) => acc + ex.sets.length,
+            0
+          );
+          return (
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-center gap-3 min-w-0">
+                <span
+                  className={`w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0 ${
+                    activeLiveSession.isPaused ? '' : 'animate-pulse'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-emerald-800 dark:text-emerald-300 truncate">
+                    Entreno en curso: {activeLiveSession.routineName}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+                    <span className="font-mono font-bold text-foreground">
+                      {formatLiveDuration(liveElapsed)}
+                    </span>
+                    {activeLiveSession.isPaused && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
+                        En pausa
+                      </span>
+                    )}
+                    {restRem > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 font-semibold">
+                        Descanso {formatLiveDuration(restRem)}
+                      </span>
+                    )}
+                    <span>
+                      &bull; {doneSets}/{totalLiveSets} series
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setCurrentMainTab('live')}
+                className="saas-btn min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Volver al entreno</span>
+              </button>
+            </div>
+          );
+        })()}
+
         {/* Banner de Mensajes de Estado */}
         {statusMessage && (
           <div
@@ -1577,7 +1664,7 @@ export default function WorkoutStudioPage() {
               setExerciseRecordMap(updatedHistory);
               setStatusMessage({ type: 'success', text: summaryText });
             }}
-            onApplyNextProgression={() => handleApplyProgressiveOverload('optimal')}
+            onApplyNextProgression={() => setIsProgressionModalOpen(true)}
             onUpdateRestSeconds={(blockId, restSeconds) => {
               setRoutine((prev) => ({
                 ...prev,
@@ -1982,8 +2069,8 @@ export default function WorkoutStudioPage() {
 
                   <button
                     type="button"
-                    onClick={() => handleApplyProgressiveOverload('optimal')}
-                    title="Ajusta automáticamente pesos, series, repeticiones y descansos según tu historial"
+                    onClick={() => setIsProgressionModalOpen(true)}
+                    title="Ver cuadro de recomendaciones de sobrecarga progresiva sin modificar pesos ni reps automáticamente"
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition-all duration-200 hover:-translate-y-0.5 active:scale-95"
                   >
                     <TrendingUp className="w-3.5 h-3.5" />
@@ -3623,6 +3710,44 @@ export default function WorkoutStudioPage() {
       <Exercise3DModal
         exercise={active3DExercise}
         onClose={() => setActive3DExercise(null)}
+      />
+
+      {/* Cuadro de Recomendaciones de Progresión Automática */}
+      <ProgressionAdviceModal
+        isOpen={isProgressionModalOpen}
+        routine={routine}
+        onClose={() => setIsProgressionModalOpen(false)}
+        onApplySingle={(blockId, suggested, exerciseName) => {
+          setRoutine((prev) => ({
+            ...prev,
+            blocks: prev.blocks.map((b) =>
+              b.id === blockId
+                ? {
+                    ...b,
+                    sets: suggested.sets,
+                    reps: suggested.reps,
+                    weightKg: suggested.weightKg,
+                    restSeconds: suggested.restSeconds,
+                  }
+                : b
+            ),
+          }));
+          setStatusMessage({
+            type: 'success',
+            text: `Sugerencia aplicada en "${exerciseName}": ${suggested.sets}×${suggested.reps} · ${suggested.weightKg} kg.`,
+          });
+        }}
+        onApplyAll={(updatedRoutine, count) => {
+          setRoutine(updatedRoutine);
+          setIsProgressionModalOpen(false);
+          setStatusMessage({
+            type: 'success',
+            text:
+              count > 0
+                ? `Recomendaciones de progresión aplicadas en ${count} ejercicios.`
+                : 'Rutina revisada sin cambios pendientes.',
+          });
+        }}
       />
 
       {/* Planificador Semanal de Mesociclo (F1) */}

@@ -31,6 +31,7 @@ export function Exercise3DModal({
   const [isPlaying, setIsPlaying] = useState(true);
   const [speed, setSpeed] = useState<0.5 | 1>(1);
   const [highlightMuscles, setHighlightMuscles] = useState(true);
+  const [showLegend, setShowLegend] = useState(true);
   const [resetSignal, setResetSignal] = useState(0);
 
   if (!exercise) return null;
@@ -71,6 +72,8 @@ export function Exercise3DModal({
             speed={speed}
             highlightMuscles={highlightMuscles}
             resetSignal={resetSignal}
+            showLegend={showLegend}
+            onToggleLegend={() => setShowLegend((v) => !v)}
           />
 
           {/* Barra de Controles Interactivos */}
@@ -95,11 +98,12 @@ export function Exercise3DModal({
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => setHighlightMuscles((h) => !h)}
-                className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98] ${
+                aria-pressed={highlightMuscles}
+                className={`min-h-[42px] px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98] ${
                   highlightMuscles
                     ? 'bg-rose-500/15 border-rose-500/35 text-rose-700 dark:text-rose-300'
                     : 'bg-muted/50 border-border/60 text-muted-foreground'
@@ -111,9 +115,23 @@ export function Exercise3DModal({
 
               <button
                 type="button"
+                onClick={() => setShowLegend((v) => !v)}
+                aria-pressed={showLegend}
+                className={`min-h-[42px] px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98] ${
+                  showLegend
+                    ? 'bg-blue-500/15 border-blue-500/35 text-blue-700 dark:text-blue-300'
+                    : 'bg-muted/50 border-border/60 text-muted-foreground'
+                }`}
+              >
+                {showLegend ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{showLegend ? 'Ocultar leyenda' : 'Mostrar leyenda'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setResetSignal((n) => n + 1)}
                 title="Restablecer cámara 3D"
-                className="min-h-[40px] px-3 py-2 rounded-lg bg-muted/50 hover:bg-muted border border-border/60 text-foreground text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98]"
+                className="min-h-[42px] px-3 py-2 rounded-lg bg-muted/50 hover:bg-muted border border-border/60 text-foreground text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98]"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Cámara</span>

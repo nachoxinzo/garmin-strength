@@ -1199,12 +1199,12 @@ export function buildGymEquipmentRig(
     group.add(topBar);
   } else if (rigType === 'hip_thrust_bench') {
     label = 'Banco Hip Thrust + Barra Olímpica';
-    cameraPos = [2.4, 1.55, 2.35];
-    cameraTarget = [0, 0.52, -0.05];
+    cameraPos = [2.25, 1.35, 2.15];
+    cameraTarget = [0, 0.42, 0.08];
 
-    addBox(group, 0.85, 0.09, 0.36, 0, 0.4, -0.46, padMat);
-    addBox(group, 0.07, 0.38, 0.07, -0.34, 0.19, -0.46, frameMat);
-    addBox(group, 0.07, 0.38, 0.07, 0.34, 0.19, -0.46, frameMat);
+    addBox(group, 0.85, 0.09, 0.36, 0, 0.34, -0.46, padMat);
+    addBox(group, 0.07, 0.32, 0.07, -0.34, 0.16, -0.46, frameMat);
+    addBox(group, 0.07, 0.32, 0.07, 0.34, 0.16, -0.46, frameMat);
     addBox(group, 0.82, 0.04, 0.32, 0, 0.02, -0.46, frameMat);
   } else if (rigType === 'preacher_bench') {
     label = exercise.equipment === 'Barra' ? 'Banco Scott + Barra Z' : 'Banco Scott + Mancuerna';

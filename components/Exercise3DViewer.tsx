@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { X } from 'lucide-react';
 import { CatalogExercise } from '@/lib/exercise-catalog';
 import {
   buildAnatomicalMannequin,
@@ -22,6 +23,8 @@ interface Exercise3DViewerProps {
   speed: number; // 0.5 | 1
   highlightMuscles: boolean;
   resetSignal: number;
+  showLegend?: boolean;
+  onToggleLegend?: () => void;
 }
 
 // Paletas de estudio reutilizables para evitar asignaciones por frame
@@ -195,9 +198,13 @@ export function Exercise3DViewer({
   speed,
   highlightMuscles,
   resetSignal,
+  showLegend,
+  onToggleLegend,
 }: Exercise3DViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const tensionBarRef = useRef<HTMLDivElement | null>(null);
+  const [internalShowLegend, setInternalShowLegend] = useState(true);
+  const isLegendVisible = showLegend ?? internalShowLegend;
   const isPlayingRef = useRef(isPlaying);
   const speedRef = useRef(speed);
   const highlightRef = useRef(highlightMuscles);
@@ -944,29 +951,37 @@ export function Exercise3DViewer({
           useBarCenter = true;
         }
       } else if (rigType === 'hip_thrust_bench') {
-        const hipY = 0.16 + c * 0.28;
-        const hipZ = -0.02;
-        pelvisPivot.position.set(0, hipY, hipZ);
-        pelvisPivot.rotation.x = -0.82 - c * 0.7;
-        applyLegIK(hipY, hipZ, 0.044, 0.38);
+        // Bisagra anatómica apoyando escápulas (y_local = 0.43, z_back = -0.095) sobre borde frontal del banco (y = 0.385, z = -0.30)
+        const theta = -0.78 - c * (Math.PI / 2 - 0.78); // -0.78 rad (abajo) -> -PI/2 (bloqueo horizontal)
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+        const L_SCAP = 0.43;
+        const Z_BACK = -0.095;
+        const pelvisY = 0.385 - (L_SCAP * cosT - Z_BACK * sinT);
+        const pelvisZ = -0.3 - (L_SCAP * sinT + Z_BACK * cosT);
+
+        pelvisPivot.position.set(0, pelvisY, pelvisZ);
+        pelvisPivot.rotation.x = theta;
+        spinePivot.rotation.x = 0.05;
+        applyWorldLegIK(0.044, 0.58, 'both');
 
         rootGroup.updateMatrixWorld(true);
-        anchorBarCenter.set(0, 0.04, 0.145);
+        anchorBarCenter.set(0, 0.05, 0.135);
         pelvisPivot.localToWorld(anchorBarCenter);
-        anchorBarRight.set(1, 0.04, 0.145);
+        anchorBarRight.set(1, 0.05, 0.135);
         pelvisPivot.localToWorld(anchorBarRight);
         barDir.copy(anchorBarRight).sub(anchorBarCenter).normalize();
         explicitBarQuat.setFromUnitVectors(xAxis, barDir);
         useBarCenter = true;
         useExplicitBarQuat = true;
 
-        targetHandL.set(-0.32, 0.04, 0.145);
+        targetHandL.set(-0.3, 0.05, 0.135);
         pelvisPivot.localToWorld(targetHandL);
-        targetHandR.set(0.32, 0.04, 0.145);
+        targetHandR.set(0.3, 0.05, 0.135);
         pelvisPivot.localToWorld(targetHandR);
-        poleElbowL.set(-0.35, 0.18, -0.08);
+        poleElbowL.set(-0.34, 0.24, -0.06);
         pelvisPivot.localToWorld(poleElbowL);
-        poleElbowR.set(0.35, 0.18, -0.08);
+        poleElbowR.set(0.34, 0.24, -0.06);
         pelvisPivot.localToWorld(poleElbowR);
         solveTwoBoneArmIK(leftArm, chestPivot, targetHandL, poleElbowL);
         solveTwoBoneArmIK(rightArm, chestPivot, targetHandR, poleElbowR);
@@ -1904,34 +1919,47 @@ export function Exercise3DViewer({
       </div>
 
       {/* Leyenda anatómica en tiempo real (Primarios vs Secundarios) */}
-      <div className="pointer-events-none absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-[80%] px-3 py-2 rounded-lg bg-card/88 dark:bg-slate-950/82 backdrop-blur-xs border border-border/70 text-[11px] text-foreground shadow-xs space-y-1">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-300">
-            <span className="w-2 h-2 rounded-full bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.85)]" />
-            <span>Primario:</span>
-          </span>
-          <span className="text-foreground font-medium">{primaryLabels}</span>
-        </div>
-        {secondaryLabels && (
+      {isLegendVisible && (
+        <div className="pointer-events-none absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-[80%] px-3 py-2 pr-8 rounded-lg bg-card/88 dark:bg-slate-950/82 backdrop-blur-xs border border-border/70 text-[11px] text-foreground shadow-xs space-y-1">
+          <button
+            type="button"
+            onClick={() =>
+              onToggleLegend ? onToggleLegend() : setInternalShowLegend(false)
+            }
+            aria-label="Ocultar leyenda de músculos"
+            title="Ocultar leyenda"
+            className="pointer-events-auto absolute top-1.5 right-1.5 w-6 h-6 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted/80 transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-amber-600 dark:text-amber-300">
-              <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(250,204,21,0.75)]" />
-              <span>Secundario:</span>
+            <span className="inline-flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-300">
+              <span className="w-2 h-2 rounded-full bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.85)]" />
+              <span>Primario:</span>
             </span>
-            <span className="text-muted-foreground dark:text-slate-300">{secondaryLabels}</span>
+            <span className="text-foreground font-medium">{primaryLabels}</span>
           </div>
-        )}
-        <div className="pt-0.5 flex items-center gap-2">
-          <span className="text-[10px] uppercase tracking-wider text-muted-foreground shrink-0">Activación</span>
-          <div className="flex-1 h-1.5 rounded-full bg-muted dark:bg-slate-800 overflow-hidden min-w-[72px]">
-            <div
-              ref={tensionBarRef}
-              className="h-full rounded-full bg-gradient-to-r from-rose-500 via-red-500 to-amber-400 transition-[width] duration-75"
-              style={{ width: highlightMuscles ? '50%' : '0%' }}
-            />
+          {secondaryLabels && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-amber-600 dark:text-amber-300">
+                <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(250,204,21,0.75)]" />
+                <span>Secundario:</span>
+              </span>
+              <span className="text-muted-foreground dark:text-slate-300">{secondaryLabels}</span>
+            </div>
+          )}
+          <div className="pt-0.5 flex items-center gap-2">
+            <span className="text-[10px] uppercase tracking-wider text-muted-foreground shrink-0">Activación</span>
+            <div className="flex-1 h-1.5 rounded-full bg-muted dark:bg-slate-800 overflow-hidden min-w-[72px]">
+              <div
+                ref={tensionBarRef}
+                className="h-full rounded-full bg-gradient-to-r from-rose-500 via-red-500 to-amber-400 transition-[width] duration-75"
+                style={{ width: highlightMuscles ? '50%' : '0%' }}
+              />
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

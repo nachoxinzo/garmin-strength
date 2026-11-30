@@ -2,6 +2,12 @@ import { StrengthRoutine, WorkoutExerciseBlock } from './types';
 
 export type EffortRating = 'easy' | 'optimal' | 'hard';
 
+export interface RecordedSetPerformance {
+  setIndex: number;
+  weightKg: number;
+  reps: number;
+}
+
 export interface ExerciseProgressRecord {
   exerciseId: string;
   lastDate: string;
@@ -15,11 +21,37 @@ export interface ExerciseProgressRecord {
   bestWeightKg?: number;
   bestReps?: number;
   bestEstimated1RM?: number;
+  lastSetDetails?: RecordedSetPerformance[];
 }
 
+export type ProgressionActionType =
+  | 'increase_weight'
+  | 'increase_reps'
+  | 'increase_sets'
+  | 'deload'
+  | 'consolidate';
+
 export interface ProgressionChange {
+  blockId: string;
+  exerciseId: string;
   exerciseName: string;
+  effortUsed: EffortRating;
+  hasHistory: boolean;
+  current: {
+    sets: number;
+    reps: number;
+    weightKg: number;
+    restSeconds: number;
+  };
+  suggested: {
+    sets: number;
+    reps: number;
+    weightKg: number;
+    restSeconds: number;
+  };
   summary: string; // ej. "+2.5 kg (60 -> 62.5 kg)" o "+2 reps (10 -> 12)"
+  reason: string;
+  actionType: ProgressionActionType;
 }
 
 const PROGRESSION_STORAGE_KEY = 'garmin_strength_progression_v1';
@@ -55,7 +87,8 @@ function computeEpley1RM(weightKg: number, reps: number): number {
  */
 export function recordSingleExerciseCompletion(
   block: WorkoutExerciseBlock,
-  effort: EffortRating
+  effort: EffortRating,
+  performedSets?: RecordedSetPerformance[]
 ): Record<string, ExerciseProgressRecord> {
   const history = loadProgressionHistory();
   const today = new Date().toISOString().slice(0, 10);
@@ -80,6 +113,8 @@ export function recordSingleExerciseCompletion(
     bestWeightKg: isNew1RM ? block.weightKg : prev?.bestWeightKg ?? block.weightKg,
     bestReps: isNew1RM ? block.reps : prev?.bestReps ?? block.reps,
     bestEstimated1RM: Math.max(prevBest1RM, current1RM),
+    lastSetDetails:
+      performedSets && performedSets.length > 0 ? performedSets : prev?.lastSetDetails,
   };
 
   saveProgressionHistory(history);
@@ -160,6 +195,8 @@ export function computeProgressiveOverload(
     let nextWeight = block.weightKg;
     let nextRest = block.restSeconds;
     const changeParts: string[] = [];
+    let reason = '';
+    let actionType: ProgressionActionType = 'consolidate';
 
     // 1. Protección automática por fatiga acumulada (2+ sesiones seguidas al límite)
     if (record && record.consecutiveHardCount >= 2) {
@@ -169,31 +206,47 @@ export function computeProgressiveOverload(
       }
       nextRest = Math.min(240, nextRest + 15);
       changeParts.push(`+15s descanso`);
+      actionType = 'deload';
+      reason =
+        'Llevas 2 o más sesiones puntuando este ejercicio "Al límite". Se recomienda descarga de fatiga reduciendo volumen o ampliando descanso.';
     } else if (effort === 'hard') {
       // Fue muy duro: mantener carga y dar +15s de recuperación para consolidar
       nextRest = Math.min(240, nextRest + 15);
       changeParts.push(`mantiene carga, +15s descanso`);
+      actionType = 'consolidate';
+      reason =
+        'La última referencia fue muy exigente (RIR 0-1). Conviene consolidar peso y repeticiones con algo más de descanso.';
     } else if (effort === 'easy') {
       // Sobrado: Progresión agresiva controlada
       if (isBodyweight) {
         nextReps = Math.min(20, block.reps + 2);
         changeParts.push(`+2 reps (${block.reps}→${nextReps})`);
+        actionType = 'increase_reps';
         if (block.reps >= 14 && block.sets < 4) {
           nextSets = block.sets + 1;
           changeParts.push(`+1 serie`);
+          actionType = 'increase_sets';
         }
+        reason =
+          'Esfuerzo percibido fácil en autocarga: margen claro para sumar repeticiones o volumen efectivo.';
       } else if (block.reps >= 10 || block.exercise.tier === 1) {
         const increment = isLowerBodyCompound ? 5 : 2.5;
         nextWeight = roundToPlate(block.weightKg + increment);
         changeParts.push(`+${increment} kg (${block.weightKg}→${nextWeight} kg)`);
+        actionType = 'increase_weight';
         // Si subimos peso tras alcanzar techo de reps, reajustamos reps base
         if (block.reps >= 12) {
           nextReps = 8;
           changeParts.push(`reps 12→8`);
         }
+        reason =
+          'Esfuerzo fácil con buena base de repeticiones: listo para subir carga progresiva.';
       } else {
         nextReps = block.reps + 2;
         changeParts.push(`+2 reps (${block.reps}→${nextReps})`);
+        actionType = 'increase_reps';
+        reason =
+          'Esfuerzo fácil: aumenta primero el rango de repeticiones antes de dar el salto de peso.';
       }
     } else {
       // Óptimo (RIR 1-2): Doble progresión clásica
@@ -205,30 +258,56 @@ export function computeProgressiveOverload(
           nextRest = nextRest - 15;
           changeParts.push(`-15s desc`);
         }
+        actionType = 'increase_reps';
+        reason = `Doble progresión (techo ${repCeiling} reps): añade 1 repetición manteniendo la técnica limpia.`;
       } else {
         if (isBodyweight) {
           if (block.sets < 5) {
             nextSets = block.sets + 1;
             changeParts.push(`+1 serie (${block.sets}→${nextSets})`);
+            actionType = 'increase_sets';
+            reason =
+              'Alcanzaste el techo de repeticiones en peso corporal: añadir 1 serie aporta nuevo estímulo.';
           } else {
             nextReps = block.reps + 1;
             changeParts.push(`+1 rep`);
+            actionType = 'increase_reps';
+            reason =
+              'Ya estás en 5 series: prolonga ligeramente la serie o valora añadir lastre.';
           }
         } else {
           const increment = isLowerBodyCompound ? 5 : 2.5;
           nextWeight = roundToPlate(block.weightKg + increment);
           nextReps = block.exercise.tier === 1 ? 6 : 8;
           changeParts.push(`+${increment} kg (${block.weightKg}→${nextWeight} kg), reps→${nextReps}`);
+          actionType = 'increase_weight';
+          reason = `Superaste el techo de ${repCeiling} reps con estímulo óptimo: sube carga y reinicia ciclo de repeticiones.`;
         }
       }
     }
 
-    if (changeParts.length > 0) {
-      changes.push({
-        exerciseName: block.exercise.name,
-        summary: changeParts.join(' · '),
-      });
-    }
+    changes.push({
+      blockId: block.id,
+      exerciseId: block.exercise.id,
+      exerciseName: block.exercise.name,
+      effortUsed: effort,
+      hasHistory: Boolean(record),
+      current: {
+        sets: block.sets,
+        reps: block.reps,
+        weightKg: block.weightKg,
+        restSeconds: block.restSeconds,
+      },
+      suggested: {
+        sets: nextSets,
+        reps: nextReps,
+        weightKg: nextWeight,
+        restSeconds: nextRest,
+      },
+      summary: changeParts.join(' · ') || 'Mantener parámetros actuales',
+      reason,
+      actionType,
+    });
 
     return {
       ...block,

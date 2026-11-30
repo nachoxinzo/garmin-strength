@@ -32,6 +32,7 @@ import { CatalogExercise } from '@/lib/exercise-catalog';
 import { loadGarminWellnessSnapshot } from '@/lib/garmin-wellness-client';
 import {
   DbWorkoutLog,
+  getWorkoutLogsCsvFromSupabase,
   isSupabaseConfigured,
   parseCsvToDbLogs,
   syncWorkoutLogsToSupabase,
@@ -43,6 +44,18 @@ import {
   loadProgressionHistory,
   recordSingleExerciseCompletion
 } from '@/lib/progressive-overload-engine';
+import {
+  clearActiveLiveSession,
+  computeLiveElapsedSeconds,
+  computeRestRemainingSeconds,
+  loadActiveLiveSession,
+  saveActiveLiveSession,
+} from '@/lib/live-workout-storage';
+import {
+  buildLastSessionSetsMap,
+  ExerciseLastSessionSets,
+  lookupLastSessionSet,
+} from '@/lib/last-session-sets';
 import { getExpertGymExercises } from '@/lib/expert-gym-guide';
 import { generateSingleWarmupSet, generateWarmupRamp } from '@/lib/warmup-calculator';
 import { calculateBarbellPlates } from '@/lib/plate-calculator';
@@ -159,6 +172,7 @@ export function LiveTrackerTab({
   onSwapLiveExercise,
 }: LiveTrackerTabProps) {
   const [history, setHistory] = useState<Record<string, ExerciseProgressRecord>>({});
+  const [lastSessionSetsMap, setLastSessionSetsMap] = useState<Record<string, ExerciseLastSessionSets>>({});
   const [notesMap, setNotesMap] = useState<Record<string, ExerciseNoteRecord>>({});
   const [liveExercises, setLiveExercises] = useState<LiveExerciseState[]>([]);
 
@@ -172,15 +186,21 @@ export function LiveTrackerTab({
   const [active3DExercise, setActive3DExercise] = useState<StrengthRoutine['blocks'][number]['exercise'] | null>(null);
   const [prToast, setPrToast] = useState<{ title: string; subtitle: string } | null>(null);
   const [objectiveReport, setObjectiveReport] = useState<WorkoutObjectiveReport | null>(null);
-  const [progressionApplied, setProgressionApplied] = useState(false);
 
-  // Cronómetro global de la sesión
+  // Cronómetro global de la sesión (basado en reloj de pared para sobrevivir a cambios de pestaña)
   const [isSessionActive, setIsSessionActive] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [accumulatedElapsedMs, setAccumulatedElapsedMs] = useState(0);
+  const [runningSinceMs, setRunningSinceMs] = useState<number | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [isFinished, setIsFinished] = useState(false);
+  const [activeRoutineMeta, setActiveRoutineMeta] = useState<{ id: string; name: string }>({
+    id: routine.id,
+    name: routine.name,
+  });
 
-  // Temporizador automático de descanso entre series
+  // Temporizador automático de descanso entre series (basado en timestamp objetivo)
+  const [restEndsAtMs, setRestEndsAtMs] = useState<number | null>(null);
   const [restRemaining, setRestRemaining] = useState(0);
   const [restTotal, setRestTotal] = useState(0);
   const [isRestRunning, setIsRestRunning] = useState(false);
@@ -188,15 +208,68 @@ export function LiveTrackerTab({
   const [editingRestExIndex, setEditingRestExIndex] = useState<number | null>(null);
   const [swappingExIndex, setSwappingExIndex] = useState<number | null>(null);
   const skipNextRoutineSyncRef = useRef(false);
+  const hasHydratedSessionRef = useRef(false);
+  const lastRestBeepSecondRef = useRef<number | null>(null);
   const finishCtaRef = useRef<HTMLDivElement | null>(null);
 
   // Mantener pantalla encendida mientras el entreno está activo
   useWakeLock(isSessionActive && !isFinished);
 
-  // Cargar historial previo y notas técnicas
+  // Cargar historial previo, historial por serie ("Anterior") y notas técnicas
   useEffect(() => {
-    setHistory(loadProgressionHistory());
+    const progHistory = loadProgressionHistory();
+    setHistory(progHistory);
     setNotesMap(loadExerciseNotes());
+
+    const rawCsv = typeof window !== 'undefined' ? localStorage.getItem('hevy_raw_csv_cache') : '';
+    setLastSessionSetsMap(buildLastSessionSetsMap(rawCsv, progHistory));
+
+    if ((!rawCsv || rawCsv.trim().length === 0) && isSupabaseConfigured()) {
+      void getWorkoutLogsCsvFromSupabase().then((cloudCsv) => {
+        if (!cloudCsv) return;
+        try {
+          localStorage.setItem('hevy_raw_csv_cache', cloudCsv);
+        } catch {
+          // ignore
+        }
+        setLastSessionSetsMap(buildLastSessionSetsMap(cloudCsv, progHistory));
+      });
+    }
+  }, []);
+
+  // Hidratar sesión en vivo activa si el usuario vuelve de otra pestaña o recarga
+  useEffect(() => {
+    const saved = loadActiveLiveSession();
+    hasHydratedSessionRef.current = true;
+    if (saved && saved.isSessionActive && saved.liveExercises.length > 0) {
+      setLiveExercises(saved.liveExercises);
+      setIsSessionActive(true);
+      setIsPaused(saved.isPaused);
+      setIsFinished(false);
+      setAccumulatedElapsedMs(saved.accumulatedElapsedMs);
+      setRunningSinceMs(saved.runningSinceMs);
+      setElapsedSeconds(computeLiveElapsedSeconds(saved));
+      setSoundEnabled(saved.soundEnabled);
+      setActiveRoutineMeta({
+        id: saved.routineId || routine.id,
+        name: saved.routineName || routine.name,
+      });
+
+      if (saved.restEndsAtMs !== null) {
+        const rem = computeRestRemainingSeconds(saved);
+        if (rem > 0) {
+          setRestEndsAtMs(saved.restEndsAtMs);
+          setRestTotal(saved.restTotalSeconds);
+          setRestRemaining(rem);
+          setIsRestRunning(true);
+        } else {
+          setRestEndsAtMs(null);
+          setRestRemaining(0);
+          setIsRestRunning(false);
+        }
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -205,12 +278,15 @@ export function LiveTrackerTab({
       return;
     }
 
-    // Solo inicializar si no hay una sesión activa en curso con datos ya marcados
-    setLiveExercises((prev) => {
-      const hasAnyCompleted = prev.some((ex) => ex.sets.some((s) => s.completed));
-      if (isSessionActive && hasAnyCompleted) return prev;
+    // Nunca sobrescribir si hay una sesión activa hidratada o en curso
+    const persisted = loadActiveLiveSession();
+    if (isSessionActive || (persisted && persisted.isSessionActive && persisted.liveExercises.length > 0)) {
+      return;
+    }
 
-      return routine.blocks.map((block) => ({
+    setActiveRoutineMeta({ id: routine.id, name: routine.name });
+    setLiveExercises(
+      routine.blocks.map((block) => ({
         blockId: block.id,
         exercise: block.exercise,
         restSeconds: block.restSeconds ?? 90,
@@ -222,52 +298,105 @@ export function LiveTrackerTab({
           reps: block.reps,
           completed: false,
         })),
-      }));
-    });
+      }))
+    );
   }, [routine, isSessionActive]);
 
-  // Tick del cronómetro global
+  // Persistir automáticamente la sesión en curso cada vez que cambia su estado
   useEffect(() => {
-    if (!isSessionActive || isPaused || isFinished) return;
-    const timer = setInterval(() => {
-      setElapsedSeconds((s) => s + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [isSessionActive, isPaused, isFinished]);
+    if (!hasHydratedSessionRef.current) return;
+    if (!isSessionActive || isFinished || liveExercises.length === 0) return;
+    saveActiveLiveSession({
+      routineId: activeRoutineMeta.id,
+      routineName: activeRoutineMeta.name,
+      isSessionActive: true,
+      isPaused,
+      accumulatedElapsedMs,
+      runningSinceMs,
+      restEndsAtMs,
+      restTotalSeconds: restTotal,
+      soundEnabled,
+      liveExercises,
+      updatedAtMs: Date.now(),
+    });
+  }, [
+    isSessionActive,
+    isFinished,
+    isPaused,
+    accumulatedElapsedMs,
+    runningSinceMs,
+    restEndsAtMs,
+    restTotal,
+    soundEnabled,
+    liveExercises,
+    activeRoutineMeta,
+  ]);
 
-  // Tick del temporizador de descanso automático
+  // Tick del cronómetro global usando reloj real (no se detiene al cambiar de pestaña)
   useEffect(() => {
-    if (!isRestRunning || restRemaining <= 0) return;
-    const timer = setInterval(() => {
-      setRestRemaining((prev) => {
-        if (prev <= 1) {
-          setIsRestRunning(false);
-          if (soundEnabled) playRestBeep(1046, 0.35);
-          triggerVibration([200, 100, 200]);
-          if (
-            typeof Notification !== 'undefined' &&
-            Notification.permission === 'granted' &&
-            document.hidden
-          ) {
-            try {
-              new Notification('IronSync: Descanso completado', {
-                body: 'Listo para la siguiente serie.',
-                icon: '/icon.svg',
-              });
-            } catch {
-              // ignore notification error
-            }
+    if (!isSessionActive || isPaused || isFinished || runningSinceMs === null) return;
+
+    const updateClock = () => {
+      const next = Math.max(
+        0,
+        Math.floor((accumulatedElapsedMs + Math.max(0, Date.now() - runningSinceMs)) / 1000)
+      );
+      setElapsedSeconds(next);
+    };
+
+    updateClock();
+    const timer = setInterval(updateClock, 1000);
+    const onVisibility = () => {
+      if (!document.hidden) updateClock();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isSessionActive, isPaused, isFinished, accumulatedElapsedMs, runningSinceMs]);
+
+  // Tick del temporizador de descanso automático usando timestamp objetivo
+  useEffect(() => {
+    if (!isRestRunning || restEndsAtMs === null) return;
+
+    const checkRest = () => {
+      const rem = Math.max(0, Math.ceil((restEndsAtMs - Date.now()) / 1000));
+      if (rem <= 0) {
+        setRestRemaining(0);
+        setIsRestRunning(false);
+        setRestEndsAtMs(null);
+        lastRestBeepSecondRef.current = null;
+        if (soundEnabled) playRestBeep(1046, 0.35);
+        triggerVibration([200, 100, 200]);
+        if (
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted' &&
+          document.hidden
+        ) {
+          try {
+            new Notification('IronSync: Descanso completado', {
+              body: 'Listo para la siguiente serie.',
+              icon: '/icon.svg',
+            });
+          } catch {
+            // ignore notification error
           }
-          return 0;
         }
-        if (prev <= 4 && soundEnabled) {
-          playRestBeep(660, 0.1);
-        }
-        return prev - 1;
-      });
-    }, 1000);
+        return;
+      }
+
+      if (rem <= 3 && soundEnabled && lastRestBeepSecondRef.current !== rem) {
+        lastRestBeepSecondRef.current = rem;
+        playRestBeep(660, 0.1);
+      }
+      setRestRemaining(rem);
+    };
+
+    checkRest();
+    const timer = setInterval(checkRest, 500);
     return () => clearInterval(timer);
-  }, [isRestRunning, restRemaining, soundEnabled]);
+  }, [isRestRunning, restEndsAtMs, soundEnabled]);
 
   const stats = useMemo(() => {
     let completedSets = 0;
@@ -294,21 +423,45 @@ export function LiveTrackerTab({
     !isFinished && liveExercises.length > 0 && (isLastSetCompleted || areAllSetsCompleted);
 
   const handleStartSession = () => {
+    const now = Date.now();
     setIsSessionActive(true);
     setIsPaused(false);
     setIsFinished(false);
+    setAccumulatedElapsedMs(0);
+    setRunningSinceMs(now);
+    setElapsedSeconds(0);
+    setActiveRoutineMeta({ id: routine.id, name: routine.name });
+  };
+
+  const handleTogglePause = () => {
+    if (isPaused) {
+      setRunningSinceMs(Date.now());
+      setIsPaused(false);
+    } else {
+      const delta = runningSinceMs !== null ? Math.max(0, Date.now() - runningSinceMs) : 0;
+      const nextAcc = accumulatedElapsedMs + delta;
+      setAccumulatedElapsedMs(nextAcc);
+      setRunningSinceMs(null);
+      setElapsedSeconds(Math.floor(nextAcc / 1000));
+      setIsPaused(true);
+    }
   };
 
   const handleResetSession = () => {
+    clearActiveLiveSession();
     setIsSessionActive(false);
     setIsPaused(false);
+    setAccumulatedElapsedMs(0);
+    setRunningSinceMs(null);
     setElapsedSeconds(0);
     setIsFinished(false);
     setIsRestRunning(false);
+    setRestEndsAtMs(null);
     setRestRemaining(0);
+    lastRestBeepSecondRef.current = null;
     setObjectiveReport(null);
     setPrToast(null);
-    setProgressionApplied(false);
+    setActiveRoutineMeta({ id: routine.id, name: routine.name });
     setLiveExercises(
       routine.blocks.map((block) => ({
         blockId: block.id,
@@ -326,10 +479,26 @@ export function LiveTrackerTab({
     );
   };
 
+  const handleDiscardSession = () => {
+    if (
+      !window.confirm(
+        '¿Descartar el entrenamiento en curso? Se perderán las series marcadas en esta sesión.'
+      )
+    ) {
+      return;
+    }
+    handleResetSession();
+  };
+
   const toggleSetCompleted = (exIndex: number, setIndex: number) => {
     if (!isSessionActive) {
+      const now = Date.now();
       setIsSessionActive(true);
       setIsPaused(false);
+      setIsFinished(false);
+      setAccumulatedElapsedMs(0);
+      setRunningSinceMs(now);
+      setActiveRoutineMeta({ id: routine.id, name: routine.name });
     }
 
     const targetExercise = liveExercises[exIndex];
@@ -412,6 +581,7 @@ export function LiveTrackerTab({
 
       if (completesFinalWorkoutSet) {
         setIsRestRunning(false);
+        setRestEndsAtMs(null);
         setRestRemaining(0);
         setTimeout(() => {
           finishCtaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -420,8 +590,10 @@ export function LiveTrackerTab({
         // Lanzar descanso automáticamente al marcar la serie como realizada
         const restSecs = targetExercise.restSeconds ?? 90;
         if (restSecs > 0) {
+          lastRestBeepSecondRef.current = null;
           setRestTotal(restSecs);
           setRestRemaining(restSecs);
+          setRestEndsAtMs(Date.now() + restSecs * 1000);
           setIsRestRunning(true);
         }
       }
@@ -541,8 +713,14 @@ export function LiveTrackerTab({
   };
 
   const adjustActiveRestRemaining = (delta: number) => {
-    const next = delta < 0 ? Math.max(5, restRemaining + delta) : restRemaining + delta;
+    const baseRem =
+      restEndsAtMs !== null
+        ? Math.max(0, Math.ceil((restEndsAtMs - Date.now()) / 1000))
+        : restRemaining;
+    const next = delta < 0 ? Math.max(5, baseRem + delta) : baseRem + delta;
+    setRestEndsAtMs(Date.now() + next * 1000);
     setRestRemaining(next);
+    lastRestBeepSecondRef.current = null;
     if (delta > 0) {
       setRestTotal((t) => Math.max(t, next));
     }
@@ -571,7 +749,20 @@ export function LiveTrackerTab({
   };
 
   const handleFinishWorkout = () => {
+    const runningDelta =
+      !isPaused && runningSinceMs !== null ? Math.max(0, Date.now() - runningSinceMs) : 0;
+    const finalElapsedSeconds = Math.max(
+      elapsedSeconds,
+      Math.floor((accumulatedElapsedMs + runningDelta) / 1000)
+    );
+
+    clearActiveLiveSession();
+    setIsSessionActive(false);
+    setIsPaused(false);
+    setRunningSinceMs(null);
+    setElapsedSeconds(finalElapsedSeconds);
     setIsRestRunning(false);
+    setRestEndsAtMs(null);
     setRestRemaining(0);
     setIsFinished(true);
 
@@ -625,6 +816,12 @@ export function LiveTrackerTab({
         doneSets.reduce((acc, s) => acc + s.reps, 0) / doneSets.length
       );
 
+      const doneSetDetails = doneSets.map((s, idx) => ({
+        setIndex: idx,
+        weightKg: s.weightKg,
+        reps: s.reps,
+      }));
+
       latestHistory = recordSingleExerciseCompletion(
         {
           id: ex.blockId,
@@ -634,7 +831,8 @@ export function LiveTrackerTab({
           weightKg: maxWeight,
           restSeconds: ex.restSeconds,
         },
-        ex.effort
+        ex.effort,
+        doneSetDetails
       );
     }
 
@@ -685,7 +883,7 @@ export function LiveTrackerTab({
 
     const completionPct =
       stats.totalSets > 0 ? Math.round((stats.completedSets / stats.totalSets) * 100) : 0;
-    const durationMinutes = Math.max(1, elapsedSeconds / 60);
+    const durationMinutes = Math.max(1, finalElapsedSeconds / 60);
     const densityKgPerMin = Math.round(stats.volumeKg / durationMinutes);
 
     const muscleBreakdown = Array.from(muscleMap.entries())
@@ -708,7 +906,7 @@ export function LiveTrackerTab({
     }
 
     setObjectiveReport({
-      durationSeconds: elapsedSeconds,
+      durationSeconds: finalElapsedSeconds,
       completionPct,
       completedSets: stats.completedSets,
       totalSets: stats.totalSets,
@@ -720,10 +918,13 @@ export function LiveTrackerTab({
       verdictBody,
     });
 
+    const refreshedCsv =
+      typeof window !== 'undefined' ? localStorage.getItem('hevy_raw_csv_cache') || '' : '';
+    setLastSessionSetsMap(buildLastSessionSetsMap(refreshedCsv, latestHistory));
     setHistory(latestHistory);
     onWorkoutSaved(
       latestHistory,
-      `Entreno en vivo finalizado (${formatDuration(elapsedSeconds)} · ${stats.completedSets} series · ${stats.volumeKg} kg). Progreso guardado en ${loggedCount} ejercicios.`
+      `Entreno en vivo finalizado (${formatDuration(finalElapsedSeconds)} · ${stats.completedSets} series · ${stats.volumeKg} kg). Progreso guardado en ${loggedCount} ejercicios.`
     );
   };
 
@@ -898,16 +1099,25 @@ export function LiveTrackerTab({
               <>
                 <button
                   type="button"
-                  onClick={() => setIsPaused((p) => !p)}
-                  className="saas-btn px-3.5 py-2.5 rounded-xl bg-muted/60 hover:bg-muted border border-border/60 text-foreground text-xs font-semibold inline-flex items-center gap-1.5"
+                  onClick={handleTogglePause}
+                  className="saas-btn min-h-[42px] px-3.5 py-2 rounded-xl bg-muted/60 hover:bg-muted border border-border/60 text-foreground text-xs font-semibold inline-flex items-center gap-1.5"
                 >
                   {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
                   <span>{isPaused ? 'Reanudar' : 'Pausar'}</span>
                 </button>
                 <button
                   type="button"
+                  onClick={handleDiscardSession}
+                  title="Descartar entrenamiento en curso"
+                  className="saas-btn min-h-[42px] px-3 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-700 dark:text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Descartar</span>
+                </button>
+                <button
+                  type="button"
                   onClick={handleFinishWorkout}
-                  className="saas-btn px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm"
+                  className="saas-btn min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>Finalizar</span>
@@ -1131,23 +1341,11 @@ export function LiveTrackerTab({
             <div className="pt-3 border-t border-border/60 flex justify-end">
               <button
                 type="button"
-                disabled={progressionApplied}
-                onClick={() => {
-                  onApplyNextProgression();
-                  setProgressionApplied(true);
-                }}
-                className={`saas-btn px-4 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-2 ${
-                  progressionApplied
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-indigo-600 hover:bg-indigo-700 text-white btn-glow-indigo'
-                }`}
+                onClick={onApplyNextProgression}
+                className="saas-btn min-h-[42px] px-4 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white btn-glow-indigo"
               >
                 <TrendingUp className="w-4 h-4" />
-                <span>
-                  {progressionApplied
-                    ? 'Progresión aplicada a tu rutina'
-                    : 'Aplicar Progresión Auto para la Próxima'}
-                </span>
+                <span>Ver Recomendación de Progresión</span>
               </button>
             </div>
           )}
@@ -1381,6 +1579,9 @@ export function LiveTrackerTab({
 
                 {ex.sets.map((setRow, setIndex) => {
                   const workingSetNumber = ex.sets.slice(0, setIndex + 1).filter((s) => !s.isWarmup).length;
+                  const prevSet = !setRow.isWarmup
+                    ? lookupLastSessionSet(lastSessionSetsMap, ex.exercise, workingSetNumber, prevRecord)
+                    : null;
                   return (
                   <div
                     key={setRow.id}
@@ -1420,9 +1621,27 @@ export function LiveTrackerTab({
                     </div>
 
                     <div className="col-span-3 text-center text-xs text-muted-foreground font-medium tabular-nums">
-                      {prevRecord
-                        ? `${prevRecord.lastWeightKg}kg × ${prevRecord.lastReps}`
-                        : '—'}
+                      {setRow.isWarmup ? (
+                        <span>Calent.</span>
+                      ) : prevSet ? (
+                        setRow.completed ? (
+                          <span>{prevSet.weightKg}kg &times; {prevSet.reps}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateSetField(exIndex, setIndex, 'weightKg', prevSet.weightKg);
+                              updateSetField(exIndex, setIndex, 'reps', prevSet.reps);
+                            }}
+                            title="Aplicar peso y repeticiones de tu última serie"
+                            className="px-1.5 py-1 rounded-md hover:bg-muted hover:text-foreground transition-colors tabular-nums"
+                          >
+                            {prevSet.weightKg}kg &times; {prevSet.reps}
+                          </button>
+                        )
+                      ) : (
+                        '—'
+                      )}
                     </div>
 
                     <div className="col-span-3">
@@ -1593,6 +1812,7 @@ export function LiveTrackerTab({
                 type="button"
                 onClick={() => {
                   setIsRestRunning(false);
+                  setRestEndsAtMs(null);
                   setRestRemaining(0);
                 }}
                 className="min-h-[40px] px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-bold inline-flex items-center gap-1"

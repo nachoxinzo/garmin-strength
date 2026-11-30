@@ -60,6 +60,19 @@ function triggerHaptic(pattern = [150, 100, 150]) {
   }
 }
 
+const COMPANION_STORAGE_KEY = 'garmin_strength_companion_live_v1';
+
+interface PersistedCompanionState {
+  routine: StrengthRoutine;
+  currentBlockIndex: number;
+  currentSetIndex: number;
+  phase: 'warmup' | 'work' | 'rest' | 'cooldown' | 'finished';
+  restEndsAtMs: number | null;
+  totalCompletedSets: number;
+  totalVolumeKg: number;
+  sessionStartTime: number;
+}
+
 function LiveWorkoutContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -71,10 +84,13 @@ function LiveWorkoutContent() {
   const [currentBlockIndex, setCurrentBlockIndex] = useState(0);
   const [currentSetIndex, setCurrentSetIndex] = useState(1); // 1-based
   const [phase, setPhase] = useState<'warmup' | 'work' | 'rest' | 'cooldown' | 'finished'>('work');
+  const [restEndsAtMs, setRestEndsAtMs] = useState<number | null>(null);
   const [restSecondsRemaining, setRestSecondsRemaining] = useState(0);
   const [isTimerRunning, setIsTimerRunning] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [isWatchMode, setIsWatchMode] = useState(false);
+  const hasHydratedCompanionRef = useRef(false);
+  const lastWarnBeepRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (searchParams.get('watch') === '1' || (typeof window !== 'undefined' && window.innerWidth <= 280)) {
@@ -83,7 +99,7 @@ function LiveWorkoutContent() {
   }, [searchParams]);
 
   // Métricas acumuladas de la sesión
-  const [sessionStartTime] = useState<number>(Date.now());
+  const [sessionStartTime, setSessionStartTime] = useState<number>(() => Date.now());
   const [totalCompletedSets, setTotalCompletedSets] = useState(0);
   const [totalVolumeKg, setTotalVolumeKg] = useState(0);
   const [exerciseEfforts, setExerciseEfforts] = useState<Record<string, EffortRating>>({});
@@ -91,27 +107,97 @@ function LiveWorkoutContent() {
   // Mantener pantalla encendida en modo gimnasio mientras la sesión está activa
   const { isActive: wakeLockActive } = useWakeLock(phase !== 'finished');
 
-  // Cargar rutina desde el parámetro de URL
+  // Cargar rutina desde URL o hidratar sesión companion previa
   useEffect(() => {
     const rawData = searchParams.get('data');
+    let savedCompanion: PersistedCompanionState | null = null;
+    try {
+      const rawSaved = localStorage.getItem(COMPANION_STORAGE_KEY);
+      if (rawSaved) savedCompanion = JSON.parse(rawSaved) as PersistedCompanionState;
+    } catch {
+      savedCompanion = null;
+    }
+
     if (!rawData) {
+      if (savedCompanion && savedCompanion.routine?.blocks?.length > 0 && savedCompanion.phase !== 'finished') {
+        setRoutine(savedCompanion.routine);
+        setCurrentBlockIndex(savedCompanion.currentBlockIndex || 0);
+        setCurrentSetIndex(savedCompanion.currentSetIndex || 1);
+        setTotalCompletedSets(savedCompanion.totalCompletedSets || 0);
+        setTotalVolumeKg(savedCompanion.totalVolumeKg || 0);
+        if (savedCompanion.sessionStartTime) setSessionStartTime(savedCompanion.sessionStartTime);
+
+        if (savedCompanion.restEndsAtMs && savedCompanion.restEndsAtMs > Date.now()) {
+          const rem = Math.max(0, Math.ceil((savedCompanion.restEndsAtMs - Date.now()) / 1000));
+          setPhase(savedCompanion.phase);
+          setRestEndsAtMs(savedCompanion.restEndsAtMs);
+          setRestSecondsRemaining(rem);
+          setIsTimerRunning(true);
+        } else {
+          setPhase(
+            savedCompanion.phase === 'rest' || savedCompanion.phase === 'warmup'
+              ? 'work'
+              : savedCompanion.phase === 'cooldown'
+              ? 'finished'
+              : savedCompanion.phase
+          );
+          setRestEndsAtMs(null);
+          setRestSecondsRemaining(0);
+          setIsTimerRunning(false);
+        }
+        hasHydratedCompanionRef.current = true;
+        return;
+      }
+
       // Intentar cargar del localStorage como fallback
       try {
         const saved = localStorage.getItem('garmin_strength_current_routine');
         if (saved) {
           setRoutine(JSON.parse(saved));
+          hasHydratedCompanionRef.current = true;
           return;
         }
       } catch (e) {
         // ignore
       }
       setLoadError('No se encontró ninguna rutina para seguir en este enlace.');
+      hasHydratedCompanionRef.current = true;
       return;
     }
 
     const decoded = decodeRoutineFromShareUrl(rawData);
     if (!decoded || !decoded.blocks || decoded.blocks.length === 0) {
       setLoadError('El formato de la rutina compartida no es válido o está incompleto.');
+      hasHydratedCompanionRef.current = true;
+      return;
+    }
+
+    if (
+      savedCompanion &&
+      savedCompanion.phase !== 'finished' &&
+      savedCompanion.routine?.id === decoded.id &&
+      savedCompanion.totalCompletedSets > 0
+    ) {
+      setRoutine(savedCompanion.routine);
+      setCurrentBlockIndex(savedCompanion.currentBlockIndex || 0);
+      setCurrentSetIndex(savedCompanion.currentSetIndex || 1);
+      setTotalCompletedSets(savedCompanion.totalCompletedSets || 0);
+      setTotalVolumeKg(savedCompanion.totalVolumeKg || 0);
+      if (savedCompanion.sessionStartTime) setSessionStartTime(savedCompanion.sessionStartTime);
+      if (savedCompanion.restEndsAtMs && savedCompanion.restEndsAtMs > Date.now()) {
+        const rem = Math.max(0, Math.ceil((savedCompanion.restEndsAtMs - Date.now()) / 1000));
+        setPhase(savedCompanion.phase);
+        setRestEndsAtMs(savedCompanion.restEndsAtMs);
+        setRestSecondsRemaining(rem);
+        setIsTimerRunning(true);
+      } else {
+        setPhase(
+          savedCompanion.phase === 'rest' || savedCompanion.phase === 'warmup'
+            ? 'work'
+            : savedCompanion.phase
+        );
+      }
+      hasHydratedCompanionRef.current = true;
       return;
     }
 
@@ -119,56 +205,83 @@ function LiveWorkoutContent() {
     // Iniciar con calentamiento si existe
     if (decoded.warmupSeconds > 0) {
       setPhase('warmup');
+      setRestEndsAtMs(Date.now() + decoded.warmupSeconds * 1000);
       setRestSecondsRemaining(decoded.warmupSeconds);
       setIsTimerRunning(true);
     } else {
       setPhase('work');
     }
+    hasHydratedCompanionRef.current = true;
   }, [searchParams]);
 
-  // Manejo del temporizador (Countdown)
+  // Guardar estado companion en localStorage
   useEffect(() => {
-    let interval: any = null;
-    if (isTimerRunning && restSecondsRemaining > 0) {
-      interval = setInterval(() => {
-        setRestSecondsRemaining(prev => {
-          if (prev <= 1) {
-            // Fin de la cuenta atrás
-            if (soundEnabled) {
-              playBeep(1046, 0.4); // Nota C6 alta
-            }
-            triggerHaptic([200, 100, 200, 100, 300]);
-            handleTimerComplete();
-            return 0;
-          }
-
-          // Aviso sonoro en los últimos 3 segundos
-          if (prev <= 4 && soundEnabled) {
-            playBeep(659, 0.1);
-            triggerHaptic([100]);
-          }
-
-          return prev - 1;
-        });
-      }, 1000);
+    if (!hasHydratedCompanionRef.current || !routine) return;
+    try {
+      if (phase === 'finished') {
+        localStorage.removeItem(COMPANION_STORAGE_KEY);
+        return;
+      }
+      const payload: PersistedCompanionState = {
+        routine,
+        currentBlockIndex,
+        currentSetIndex,
+        phase,
+        restEndsAtMs,
+        totalCompletedSets,
+        totalVolumeKg,
+        sessionStartTime,
+      };
+      localStorage.setItem(COMPANION_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore
     }
+  }, [
+    routine,
+    currentBlockIndex,
+    currentSetIndex,
+    phase,
+    restEndsAtMs,
+    totalCompletedSets,
+    totalVolumeKg,
+    sessionStartTime,
+  ]);
 
-    return () => {
-      if (interval) clearInterval(interval);
+  // Manejo del temporizador basado en reloj real (Countdown)
+  useEffect(() => {
+    if (!isTimerRunning || restEndsAtMs === null) return;
+
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((restEndsAtMs - Date.now()) / 1000));
+      if (rem <= 0) {
+        setRestSecondsRemaining(0);
+        setRestEndsAtMs(null);
+        setIsTimerRunning(false);
+        lastWarnBeepRef.current = null;
+        if (soundEnabled) {
+          playBeep(1046, 0.4); // Nota C6 alta
+        }
+        triggerHaptic([200, 100, 200, 100, 300]);
+        if (phase === 'warmup' || phase === 'rest') {
+          setPhase('work');
+        } else if (phase === 'cooldown') {
+          setPhase('finished');
+        }
+        return;
+      }
+
+      if (rem <= 3 && soundEnabled && lastWarnBeepRef.current !== rem) {
+        lastWarnBeepRef.current = rem;
+        playBeep(659, 0.1);
+        triggerHaptic([100]);
+      }
+      setRestSecondsRemaining(rem);
     };
-  }, [isTimerRunning, restSecondsRemaining, soundEnabled]);
 
-  const handleTimerComplete = () => {
-    setIsTimerRunning(false);
-
-    if (phase === 'warmup') {
-      setPhase('work');
-    } else if (phase === 'rest') {
-      setPhase('work');
-    } else if (phase === 'cooldown') {
-      setPhase('finished');
-    }
-  };
+    tick();
+    const interval = setInterval(tick, 500);
+    return () => clearInterval(interval);
+  }, [isTimerRunning, restEndsAtMs, soundEnabled, phase]);
 
   // Completar la serie activa
   const handleCompleteSet = () => {
@@ -191,7 +304,9 @@ function LiveWorkoutContent() {
     if (currentSetIndex < currentBlock.sets) {
       setCurrentSetIndex(prev => prev + 1);
       if (restSecs > 0) {
+        lastWarnBeepRef.current = null;
         setPhase('rest');
+        setRestEndsAtMs(Date.now() + restSecs * 1000);
         setRestSecondsRemaining(restSecs);
         setIsTimerRunning(true);
       } else {
@@ -203,7 +318,9 @@ function LiveWorkoutContent() {
         setCurrentBlockIndex(prev => prev + 1);
         setCurrentSetIndex(1);
         if (restSecs > 0) {
+          lastWarnBeepRef.current = null;
           setPhase('rest');
+          setRestEndsAtMs(Date.now() + restSecs * 1000);
           setRestSecondsRemaining(restSecs);
           setIsTimerRunning(true);
         } else {
@@ -212,7 +329,9 @@ function LiveWorkoutContent() {
       } else {
         // ¿Hay enfriamiento?
         if (routine.cooldownSeconds > 0) {
+          lastWarnBeepRef.current = null;
           setPhase('cooldown');
+          setRestEndsAtMs(Date.now() + routine.cooldownSeconds * 1000);
           setRestSecondsRemaining(routine.cooldownSeconds);
           setIsTimerRunning(true);
         } else {
@@ -224,7 +343,9 @@ function LiveWorkoutContent() {
 
   const skipRest = () => {
     setIsTimerRunning(false);
+    setRestEndsAtMs(null);
     setRestSecondsRemaining(0);
+    lastWarnBeepRef.current = null;
     if (phase === 'warmup' || phase === 'rest') {
       setPhase('work');
     } else if (phase === 'cooldown') {
@@ -233,9 +354,14 @@ function LiveWorkoutContent() {
   };
 
   const addRestTime = (seconds: number) => {
-    setRestSecondsRemaining(prev =>
-      seconds < 0 ? Math.max(5, prev + seconds) : prev + seconds
-    );
+    const baseRem =
+      restEndsAtMs !== null
+        ? Math.max(0, Math.ceil((restEndsAtMs - Date.now()) / 1000))
+        : restSecondsRemaining;
+    const next = seconds < 0 ? Math.max(5, baseRem + seconds) : baseRem + seconds;
+    lastWarnBeepRef.current = null;
+    setRestEndsAtMs(Date.now() + next * 1000);
+    setRestSecondsRemaining(next);
   };
 
   // Ajuste en tiempo real de descanso, pesos y repeticiones
@@ -762,7 +888,14 @@ function LiveWorkoutContent() {
             </div>
 
             <button
-              onClick={() => router.push('/')}
+              onClick={() => {
+                try {
+                  localStorage.removeItem(COMPANION_STORAGE_KEY);
+                } catch {
+                  // ignore
+                }
+                router.push('/');
+              }}
               className="mt-4 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm shadow-lg transition-all active:scale-95"
             >
               Volver al Studio
