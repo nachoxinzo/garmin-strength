@@ -1688,6 +1688,29 @@ export default function WorkoutStudioPage() {
                 ),
               }));
             }}
+            onAddLiveExercise={(exercise, config, blockId) => {
+              setRoutine((prev) => ({
+                ...prev,
+                blocks: [
+                  ...prev.blocks,
+                  {
+                    id: blockId,
+                    exercise,
+                    sets: config.sets,
+                    reps: config.reps,
+                    weightKg: config.weightKg,
+                    suggestedWeightKg: config.weightKg,
+                    restSeconds: config.restSeconds,
+                  },
+                ],
+              }));
+            }}
+            onRemoveLiveExercise={(blockId) => {
+              setRoutine((prev) => ({
+                ...prev,
+                blocks: prev.blocks.filter((b) => b.id !== blockId),
+              }));
+            }}
           />
         ) : currentMainTab === 'progress' ? (
           <ProgressDashboard />

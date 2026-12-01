@@ -4,6 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Award,
+  Bell,
+  BellOff,
   Box,
   Check,
   CheckCircle2,
@@ -12,6 +14,8 @@ import {
   FileSpreadsheet,
   Flame,
   FolderOpen,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   Plus,
@@ -62,8 +66,18 @@ import { calculateBarbellPlates } from '@/lib/plate-calculator';
 import { ExerciseNoteRecord, loadExerciseNotes } from '@/lib/exercise-notes';
 import { Exercise3DModal } from './Exercise3DModal';
 import ExerciseSwapModal from './ExerciseSwapModal';
+import LiveAddExerciseModal from './LiveAddExerciseModal';
 import { NumericInput } from './NumericInput';
 import { useWakeLock } from '@/lib/use-wake-lock';
+import {
+  clearRestNotifications,
+  getNotificationPermissionState,
+  requestRestNotificationPermission,
+  showOrUpdateRestNotification,
+  startLockScreenMediaSession,
+  stopLockScreenMediaSession,
+  updateLockScreenMediaSession,
+} from '@/lib/rest-lockscreen-controller';
 
 type PrBadgeType = '1rm' | 'volume' | 'both';
 
@@ -108,6 +122,12 @@ interface LiveTrackerTabProps {
   onOpenHevyImport?: () => void;
   onUpdateRestSeconds?: (blockId: string | 'ALL', restSeconds: number) => void;
   onSwapLiveExercise?: (blockId: string, alternativeExercise: CatalogExercise, newWeightKg: number) => void;
+  onAddLiveExercise?: (
+    exercise: CatalogExercise,
+    config: { sets: number; reps: number; weightKg: number; restSeconds: number },
+    blockId: string
+  ) => void;
+  onRemoveLiveExercise?: (blockId: string) => void;
 }
 
 function computeEpley1RM(weightKg: number, reps: number): number {
@@ -170,6 +190,8 @@ export function LiveTrackerTab({
   onOpenHevyImport,
   onUpdateRestSeconds,
   onSwapLiveExercise,
+  onAddLiveExercise,
+  onRemoveLiveExercise,
 }: LiveTrackerTabProps) {
   const [history, setHistory] = useState<Record<string, ExerciseProgressRecord>>({});
   const [lastSessionSetsMap, setLastSessionSetsMap] = useState<Record<string, ExerciseLastSessionSets>>({});
@@ -204,19 +226,31 @@ export function LiveTrackerTab({
   const [restRemaining, setRestRemaining] = useState(0);
   const [restTotal, setRestTotal] = useState(0);
   const [isRestRunning, setIsRestRunning] = useState(false);
+  const [restExerciseName, setRestExerciseName] = useState('');
+  const [isOledRestMode, setIsOledRestMode] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>('default');
+  const [lockScreenAlertsEnabled, setLockScreenAlertsEnabled] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [editingRestExIndex, setEditingRestExIndex] = useState<number | null>(null);
   const [swappingExIndex, setSwappingExIndex] = useState<number | null>(null);
+  const [isAddExerciseModalOpen, setIsAddExerciseModalOpen] = useState(false);
   const skipNextRoutineSyncRef = useRef(false);
   const hasHydratedSessionRef = useRef(false);
   const lastRestBeepSecondRef = useRef<number | null>(null);
+  const lastNotifSecondRef = useRef<number | null>(null);
   const finishCtaRef = useRef<HTMLDivElement | null>(null);
 
-  // Mantener pantalla encendida mientras el entreno está activo
-  useWakeLock(isSessionActive && !isFinished);
+  // Mantener pantalla encendida mientras el entreno está activo o el modo OLED de descanso está abierto
+  useWakeLock((isSessionActive && !isFinished) || (isRestRunning && isOledRestMode));
 
-  // Cargar historial previo, historial por serie ("Anterior") y notas técnicas
+  // Cargar historial previo, estado de notificaciones y notas técnicas
   useEffect(() => {
+    const perm = getNotificationPermissionState();
+    setNotifPermission(perm);
+    if (perm === 'granted') {
+      setLockScreenAlertsEnabled(true);
+    }
+
     const progHistory = loadProgressionHistory();
     setHistory(progHistory);
     setNotesMap(loadExerciseNotes());
@@ -258,6 +292,11 @@ export function LiveTrackerTab({
       if (saved.restEndsAtMs !== null) {
         const rem = computeRestRemainingSeconds(saved);
         if (rem > 0) {
+          const activeLabel =
+            saved.liveExercises.find((ex) => ex.sets.some((s) => !s.completed))?.exercise.name ||
+            saved.liveExercises[0]?.exercise.name ||
+            'Descanso';
+          setRestExerciseName(activeLabel);
           setRestEndsAtMs(saved.restEndsAtMs);
           setRestTotal(saved.restTotalSeconds);
           setRestRemaining(rem);
@@ -269,6 +308,9 @@ export function LiveTrackerTab({
         }
       }
     }
+    return () => {
+      stopLockScreenMediaSession();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -356,9 +398,25 @@ export function LiveTrackerTab({
     };
   }, [isSessionActive, isPaused, isFinished, accumulatedElapsedMs, runningSinceMs]);
 
+  const stopRestTimer = () => {
+    setIsRestRunning(false);
+    setRestEndsAtMs(null);
+    setRestRemaining(0);
+    setIsOledRestMode(false);
+    lastRestBeepSecondRef.current = null;
+    lastNotifSecondRef.current = null;
+    stopLockScreenMediaSession();
+    void clearRestNotifications();
+  };
+
   // Tick del temporizador de descanso automático usando timestamp objetivo
   useEffect(() => {
     if (!isRestRunning || restEndsAtMs === null) return;
+
+    const activeLabel =
+      restExerciseName ||
+      liveExercises.find((ex) => ex.sets.some((s) => !s.completed))?.exercise.name ||
+      'Entreno en curso';
 
     const checkRest = () => {
       const rem = Math.max(0, Math.ceil((restEndsAtMs - Date.now()) / 1000));
@@ -366,24 +424,36 @@ export function LiveTrackerTab({
         setRestRemaining(0);
         setIsRestRunning(false);
         setRestEndsAtMs(null);
+        setIsOledRestMode(false);
         lastRestBeepSecondRef.current = null;
+        lastNotifSecondRef.current = null;
+        stopLockScreenMediaSession();
         if (soundEnabled) playRestBeep(1046, 0.35);
         triggerVibration([200, 100, 200]);
-        if (
-          typeof Notification !== 'undefined' &&
-          Notification.permission === 'granted' &&
-          document.hidden
-        ) {
-          try {
-            new Notification('IronSync: Descanso completado', {
-              body: 'Listo para la siguiente serie.',
-              icon: '/icon.svg',
-            });
-          } catch {
-            // ignore notification error
-          }
+        if (lockScreenAlertsEnabled || (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden)) {
+          void showOrUpdateRestNotification({
+            exerciseName: activeLabel,
+            remainingSeconds: 0,
+            totalSeconds: restTotal || 90,
+            finished: true,
+          });
         }
         return;
+      }
+
+      updateLockScreenMediaSession(activeLabel, rem, restTotal || rem);
+
+      if (
+        lockScreenAlertsEnabled &&
+        (lastNotifSecondRef.current === null ||
+          (document.hidden && Math.abs(lastNotifSecondRef.current - rem) >= 5))
+      ) {
+        lastNotifSecondRef.current = rem;
+        void showOrUpdateRestNotification({
+          exerciseName: activeLabel,
+          remainingSeconds: rem,
+          totalSeconds: restTotal || rem,
+        });
       }
 
       if (rem <= 3 && soundEnabled && lastRestBeepSecondRef.current !== rem) {
@@ -395,8 +465,23 @@ export function LiveTrackerTab({
 
     checkRest();
     const timer = setInterval(checkRest, 500);
-    return () => clearInterval(timer);
-  }, [isRestRunning, restEndsAtMs, soundEnabled]);
+    const onVis = () => {
+      checkRest();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [
+    isRestRunning,
+    restEndsAtMs,
+    restTotal,
+    restExerciseName,
+    liveExercises,
+    soundEnabled,
+    lockScreenAlertsEnabled,
+  ]);
 
   const stats = useMemo(() => {
     let completedSets = 0;
@@ -447,18 +532,32 @@ export function LiveTrackerTab({
     }
   };
 
+  const handleToggleLockScreenAlerts = async () => {
+    if (notifPermission === 'unsupported') return;
+    if (notifPermission === 'granted') {
+      setLockScreenAlertsEnabled((prev) => {
+        const next = !prev;
+        if (!next) void clearRestNotifications();
+        return next;
+      });
+      return;
+    }
+    const result = await requestRestNotificationPermission();
+    setNotifPermission(result);
+    if (result === 'granted') {
+      setLockScreenAlertsEnabled(true);
+    }
+  };
+
   const handleResetSession = () => {
     clearActiveLiveSession();
+    stopRestTimer();
     setIsSessionActive(false);
     setIsPaused(false);
     setAccumulatedElapsedMs(0);
     setRunningSinceMs(null);
     setElapsedSeconds(0);
     setIsFinished(false);
-    setIsRestRunning(false);
-    setRestEndsAtMs(null);
-    setRestRemaining(0);
-    lastRestBeepSecondRef.current = null;
     setObjectiveReport(null);
     setPrToast(null);
     setActiveRoutineMeta({ id: routine.id, name: routine.name });
@@ -580,9 +679,7 @@ export function LiveTrackerTab({
       const completesFinalWorkoutSet = isLastExerciseSet || !remainingIncompleteOther;
 
       if (completesFinalWorkoutSet) {
-        setIsRestRunning(false);
-        setRestEndsAtMs(null);
-        setRestRemaining(0);
+        stopRestTimer();
         setTimeout(() => {
           finishCtaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }, 80);
@@ -591,10 +688,20 @@ export function LiveTrackerTab({
         const restSecs = targetExercise.restSeconds ?? 90;
         if (restSecs > 0) {
           lastRestBeepSecondRef.current = null;
+          lastNotifSecondRef.current = restSecs;
+          setRestExerciseName(targetExercise.exercise.name);
           setRestTotal(restSecs);
           setRestRemaining(restSecs);
           setRestEndsAtMs(Date.now() + restSecs * 1000);
           setIsRestRunning(true);
+          startLockScreenMediaSession(targetExercise.exercise.name, restSecs, restSecs, stopRestTimer);
+          if (lockScreenAlertsEnabled) {
+            void showOrUpdateRestNotification({
+              exerciseName: targetExercise.exercise.name,
+              remainingSeconds: restSecs,
+              totalSeconds: restSecs,
+            });
+          }
         }
       }
     }
@@ -748,6 +855,52 @@ export function LiveTrackerTab({
     setSwappingExIndex(null);
   };
 
+  const handleAddLiveExercise = (
+    exercise: CatalogExercise,
+    config: { sets: number; reps: number; weightKg: number; restSeconds: number }
+  ) => {
+    const newBlockId = `live-ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newLiveExercise: LiveExerciseState = {
+      blockId: newBlockId,
+      exercise,
+      restSeconds: config.restSeconds,
+      effort: 'optimal',
+      sets: Array.from({ length: config.sets }, (_, i) => ({
+        id: `${newBlockId}-s-${i}`,
+        weightKg: config.weightKg,
+        reps: config.reps,
+        completed: false,
+      })),
+    };
+
+    setLiveExercises((prev) => [...prev, newLiveExercise]);
+
+    if (onAddLiveExercise) {
+      skipNextRoutineSyncRef.current = true;
+      onAddLiveExercise(exercise, config, newBlockId);
+    }
+  };
+
+  const handleRemoveLiveExercise = (exIndex: number) => {
+    if (liveExercises.length <= 1) return;
+    const target = liveExercises[exIndex];
+    if (!target) return;
+
+    const hasCompleted = target.sets.some((s) => s.completed);
+    if (
+      hasCompleted &&
+      !window.confirm(`¿Quitar "${target.exercise.name}" del entrenamiento en curso?`)
+    ) {
+      return;
+    }
+
+    setLiveExercises((prev) => prev.filter((_, idx) => idx !== exIndex));
+    if (onRemoveLiveExercise) {
+      skipNextRoutineSyncRef.current = true;
+      onRemoveLiveExercise(target.blockId);
+    }
+  };
+
   const handleFinishWorkout = () => {
     const runningDelta =
       !isPaused && runningSinceMs !== null ? Math.max(0, Date.now() - runningSinceMs) : 0;
@@ -757,13 +910,11 @@ export function LiveTrackerTab({
     );
 
     clearActiveLiveSession();
+    stopRestTimer();
     setIsSessionActive(false);
     setIsPaused(false);
     setRunningSinceMs(null);
     setElapsedSeconds(finalElapsedSeconds);
-    setIsRestRunning(false);
-    setRestEndsAtMs(null);
-    setRestRemaining(0);
     setIsFinished(true);
 
     let latestHistory = loadProgressionHistory();
@@ -1086,6 +1237,31 @@ export function LiveTrackerTab({
               {soundEnabled ? <Volume2 className="w-4 h-4 text-blue-600" /> : <VolumeX className="w-4 h-4 text-muted-foreground" />}
             </button>
 
+            {notifPermission !== 'unsupported' && (
+              <button
+                type="button"
+                onClick={handleToggleLockScreenAlerts}
+                title={
+                  notifPermission === 'denied'
+                    ? 'Notificaciones bloqueadas en el navegador'
+                    : lockScreenAlertsEnabled
+                    ? 'Avisos de cuenta atrás en pantalla de bloqueo activados'
+                    : 'Activar cuenta atrás en notificación / pantalla de bloqueo'
+                }
+                className={`saas-btn p-2.5 rounded-xl border transition-all ${
+                  lockScreenAlertsEnabled && notifPermission === 'granted'
+                    ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-700 dark:text-indigo-300'
+                    : 'bg-muted/50 hover:bg-muted border-border/60 text-muted-foreground'
+                }`}
+              >
+                {lockScreenAlertsEnabled && notifPermission === 'granted' ? (
+                  <Bell className="w-4 h-4" />
+                ) : (
+                  <BellOff className="w-4 h-4" />
+                )}
+              </button>
+            )}
+
             {!isSessionActive ? (
               <button
                 type="button"
@@ -1393,12 +1569,24 @@ export function LiveTrackerTab({
                   <button
                     type="button"
                     onClick={() => setSwappingExIndex(exIndex)}
-                    title="Cambiar este ejercicio por una alternativa similar"
+                    title="Cambiar este ejercicio por otro similar o de otro grupo muscular"
                     className="saas-btn min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-xs font-semibold"
                   >
                     <Shuffle className="w-3.5 h-3.5" />
                     <span>Cambiar</span>
                   </button>
+
+                  {!isFinished && liveExercises.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveLiveExercise(exIndex)}
+                      aria-label={`Quitar ${ex.exercise.name}`}
+                      title="Quitar ejercicio de esta sesión"
+                      className="saas-btn min-h-[38px] inline-flex items-center justify-center px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/25 text-xs font-semibold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1742,6 +1930,20 @@ export function LiveTrackerTab({
         })}
       </div>
 
+      {/* Botón para añadir nuevos ejercicios durante el entreno en vivo */}
+      {!isFinished && (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={() => setIsAddExerciseModalOpen(true)}
+            className="saas-btn min-h-[44px] w-full sm:w-auto px-5 py-2.5 rounded-xl bg-card hover:bg-accent border border-dashed border-border/90 text-foreground text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-2xs"
+          >
+            <Plus className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <span>Añadir ejercicio al entreno</span>
+          </button>
+        </div>
+      )}
+
       {/* Botón contextual al completar la última serie del entrenamiento */}
       {showBottomFinishCta && (
         <div
@@ -1810,11 +2012,16 @@ export function LiveTrackerTab({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setIsRestRunning(false);
-                  setRestEndsAtMs(null);
-                  setRestRemaining(0);
-                }}
+                onClick={() => setIsOledRestMode(true)}
+                title="Abrir cuenta atrás a pantalla completa OLED sin bloquear el móvil"
+                className="min-h-[40px] px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold inline-flex items-center gap-1 text-slate-200"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-blue-400" />
+                <span className="hidden sm:inline">Pantalla OLED</span>
+              </button>
+              <button
+                type="button"
+                onClick={stopRestTimer}
                 className="min-h-[40px] px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-bold inline-flex items-center gap-1"
               >
                 <SkipForward className="w-3.5 h-3.5" />
@@ -1831,6 +2038,96 @@ export function LiveTrackerTab({
               />
             </div>
           )}
+        </div>
+      )}
+
+      {/* Pantalla Completa Always-On OLED para Descanso sin bloquear */}
+      {isOledRestMode && isRestRunning && restRemaining > 0 && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Modo pantalla activa de descanso"
+          className="fixed inset-0 z-50 bg-black text-white flex flex-col justify-between p-6 select-none animate-in fade-in duration-150"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-slate-400 tabular-nums">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <span>Sesión: {formatDuration(elapsedSeconds)}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsOledRestMode(false)}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-semibold text-slate-200 hover:bg-slate-800 inline-flex items-center gap-1.5"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>Salir pantalla OLED</span>
+            </button>
+          </div>
+
+          <div className="flex-1 flex flex-col items-center justify-center text-center space-y-5 max-w-md w-full mx-auto">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-blue-500/15 text-blue-400 border border-blue-500/30">
+              <Flame className="w-3.5 h-3.5 animate-pulse" />
+              <span>Modo Pantalla Activa &middot; Descanso</span>
+            </div>
+
+            <div className="text-7xl sm:text-8xl font-mono font-black tracking-wider tabular-nums text-white">
+              {formatDuration(restRemaining)}
+            </div>
+
+            {restExerciseName && (
+              <p className="text-sm font-medium text-slate-400">
+                Recuperando para continuar con{' '}
+                <strong className="text-slate-200">{restExerciseName}</strong>
+              </p>
+            )}
+
+            {restTotal > 0 && (
+              <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-800">
+                <div
+                  className="h-full bg-blue-500 transition-all duration-1000 ease-linear"
+                  style={{
+                    width: `${Math.min(100, Math.round((restRemaining / restTotal) * 100))}%`,
+                  }}
+                />
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2 w-full">
+              <button
+                type="button"
+                onClick={() => adjustActiveRestRemaining(-15)}
+                className="min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-sm font-bold text-slate-200 tabular-nums"
+              >
+                -15s
+              </button>
+              <button
+                type="button"
+                onClick={() => adjustActiveRestRemaining(15)}
+                className="min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-sm font-bold text-slate-200 tabular-nums"
+              >
+                +15s
+              </button>
+              <button
+                type="button"
+                onClick={() => adjustActiveRestRemaining(30)}
+                className="min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-sm font-bold text-slate-200 tabular-nums"
+              >
+                +30s
+              </button>
+              <button
+                type="button"
+                onClick={stopRestTimer}
+                className="min-h-[46px] px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-sm font-bold text-white inline-flex items-center gap-1.5"
+              >
+                <SkipForward className="w-4 h-4" />
+                <span>Saltar</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="text-center text-[11px] text-slate-500">
+            Pantalla mantenida encendida en negro OLED para ahorrar batería
+          </div>
         </div>
       )}
 
@@ -1854,6 +2151,16 @@ export function LiveTrackerTab({
           onSelectAlternative={handleConfirmSwapExercise}
         />
       )}
+
+      {/* Modal para Añadir Nuevo Ejercicio Durante el Entreno en Vivo */}
+      <LiveAddExerciseModal
+        isOpen={isAddExerciseModalOpen}
+        onClose={() => setIsAddExerciseModalOpen(false)}
+        existingExerciseIds={liveExercises.map((ex) => ex.exercise.id)}
+        lastSessionSetsMap={lastSessionSetsMap}
+        history={history}
+        onAddExercise={handleAddLiveExercise}
+      />
     </div>
   );
 }

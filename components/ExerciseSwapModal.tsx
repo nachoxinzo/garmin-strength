@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { RefreshCw, Check, Zap, Filter, Dumbbell, Search, X } from 'lucide-react';
-import { CatalogExercise, EquipmentType, EXERCISE_CATALOG } from '@/lib/exercise-catalog';
+import { RefreshCw, Check, Zap, Filter, Dumbbell, Layers, Search, X } from 'lucide-react';
+import { CatalogExercise, EquipmentType, EXERCISE_CATALOG, MuscleGroup } from '@/lib/exercise-catalog';
 import { getSimilarExercises } from '@/lib/exercise-alternatives';
 
 interface ExerciseSwapModalProps {
@@ -20,6 +20,7 @@ export default function ExerciseSwapModal({
   onClose,
   onSelectAlternative,
 }: ExerciseSwapModalProps) {
+  const [muscleFilter, setMuscleFilter] = useState<'Similares' | 'Todos' | MuscleGroup>('Similares');
   const [equipmentFilter, setEquipmentFilter] = useState<EquipmentType | 'Todas'>('Todas');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -36,6 +37,31 @@ export default function ExerciseSwapModal({
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const displayedAlternatives = useMemo(() => {
+    if (muscleFilter !== 'Similares') {
+      return EXERCISE_CATALOG.filter((ex) => {
+        if (ex.id === currentExercise.id) return false;
+        if (muscleFilter !== 'Todos' && ex.muscleGroup !== muscleFilter) return false;
+        if (equipmentFilter !== 'Todas' && ex.equipment !== equipmentFilter) return false;
+        if (!normalizedQuery) return true;
+        return (
+          ex.name.toLowerCase().includes(normalizedQuery) ||
+          ex.muscleGroup.toLowerCase().includes(normalizedQuery) ||
+          ex.pattern.toLowerCase().includes(normalizedQuery)
+        );
+      }).map((ex) => {
+        const sameGroup = ex.muscleGroup === currentExercise.muscleGroup;
+        const samePattern = ex.pattern === currentExercise.pattern;
+        const sameEquip = ex.equipment === currentExercise.equipment;
+        const matchScore = sameGroup && samePattern ? 90 : sameGroup ? 80 : 60;
+        return {
+          exercise: ex,
+          matchScore,
+          reason: `${ex.muscleGroup} · ${ex.pattern}`,
+          recommendedWeightKg: sameGroup && sameEquip ? currentWeightKg : undefined,
+        };
+      });
+    }
+
     if (!normalizedQuery) return alternatives;
 
     const matchingSuggested = alternatives.filter(
@@ -65,9 +91,20 @@ export default function ExerciseSwapModal({
       }));
 
     return [...matchingSuggested, ...catalogExtras];
-  }, [alternatives, normalizedQuery, currentExercise, equipmentFilter, currentWeightKg]);
+  }, [alternatives, muscleFilter, normalizedQuery, currentExercise, equipmentFilter, currentWeightKg]);
 
   if (!isOpen) return null;
+
+  const muscleOptions: ('Similares' | 'Todos' | MuscleGroup)[] = [
+    'Similares',
+    'Todos',
+    'Pecho',
+    'Espalda',
+    'Piernas',
+    'Hombros',
+    'Brazos',
+    'Core',
+  ];
 
   const equipmentOptions: (EquipmentType | 'Todas')[] = [
     'Todas',
@@ -88,9 +125,9 @@ export default function ExerciseSwapModal({
               <RefreshCw className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="font-bold text-foreground text-base">Sustituir Ejercicio</h3>
+              <h3 className="font-bold text-foreground text-base">Cambiar o Sustituir Ejercicio</h3>
               <p className="text-xs text-muted-foreground">
-                ¿Máquina ocupada o no disponible en tu gimnasio?
+                Cambia por una alternativa similar o elige otro grupo muscular
               </p>
             </div>
           </div>
@@ -149,6 +186,24 @@ export default function ExerciseSwapModal({
               </button>
             )}
           </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <Layers className="w-3.5 h-3.5 text-muted-foreground shrink-0 mr-1" />
+            {muscleOptions.map((grp) => (
+              <button
+                key={grp}
+                type="button"
+                onClick={() => setMuscleFilter(grp)}
+                className={`min-h-[36px] px-2.5 py-1 rounded-lg font-medium whitespace-nowrap transition-all ${
+                  muscleFilter === grp
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'bg-muted hover:bg-accent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {grp}
+              </button>
+            ))}
+          </div>
+
           <div className="flex items-center gap-1.5 overflow-x-auto">
             <Filter className="w-3.5 h-3.5 text-muted-foreground shrink-0 mr-1" />
             {equipmentOptions.map((opt) => (
@@ -232,7 +287,7 @@ export default function ExerciseSwapModal({
 
         {/* Pie */}
         <div className="p-3.5 bg-muted/35 border-t border-border/60 flex justify-between items-center text-xs text-muted-foreground">
-          <span>{displayedAlternatives.length} alternativas encontradas</span>
+          <span>{displayedAlternatives.length} ejercicios disponibles</span>
           <button
             type="button"
             onClick={onClose}
