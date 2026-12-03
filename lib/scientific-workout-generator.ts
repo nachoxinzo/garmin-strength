@@ -1,4 +1,10 @@
-import { EXERCISE_CATALOG, CatalogExercise, EquipmentType } from './exercise-catalog';
+import {
+  CatalogExercise,
+  DEFAULT_TIMED_EXERCISE_SECONDS,
+  EquipmentType,
+  EXERCISE_CATALOG,
+  isTimedExercise,
+} from './exercise-catalog';
 import { isExerciseAllowedForProfile, TrainingEnvironment } from './smart-workout-engine';
 import { StrengthRoutine, WorkoutExerciseBlock } from './types';
 
@@ -196,14 +202,15 @@ export function generateScientificRoutine(options: GeneratorOptions): StrengthRo
   // 4. Convertir en Bloques de Ejercicios
   const blocks: WorkoutExerciseBlock[] = selectedExercises.map((exercise, index) => {
     const scheme = getScheme(exercise.tier, exercise.equipment);
+    const timed = isTimedExercise(exercise);
     return {
       id: `gen-block-${Date.now()}-${index}`,
       exercise,
       sets: scheme.sets,
-      reps: scheme.reps,
+      reps: timed ? DEFAULT_TIMED_EXERCISE_SECONDS : scheme.reps,
       weightKg: 0,
       suggestedWeightKg: 0,
-      restSeconds: scheme.restSeconds,
+      restSeconds: timed ? 60 : scheme.restSeconds,
     };
   });
 

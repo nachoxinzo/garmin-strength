@@ -1,3 +1,4 @@
+import { isTimedExercise } from './exercise-catalog';
 import { StrengthRoutine } from './types';
 
 function escapeIcsText(text: string): string {
@@ -35,8 +36,9 @@ export function formatAppleWatchNotesText(routine: StrengthRoutine): string {
 
   routine.blocks.forEach((b, idx) => {
     const weightPart = b.weightKg > 0 ? ` @ ${b.weightKg} kg` : ' (Peso Corporal)';
+    const unit = isTimedExercise(b.exercise) ? 's' : '';
     lines.push(
-      `${idx + 1}. [ ] ${b.exercise.name} — ${b.sets}x${b.reps}${weightPart} (Descanso ${b.restSeconds}s)`
+      `${idx + 1}. [ ] ${b.exercise.name} — ${b.sets}x${b.reps}${unit}${weightPart} (Descanso ${b.restSeconds}s)`
     );
   });
 

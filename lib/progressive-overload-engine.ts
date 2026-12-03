@@ -1,3 +1,4 @@
+import { isTimedExercise } from './exercise-catalog';
 import { StrengthRoutine, WorkoutExerciseBlock } from './types';
 
 export type EffortRating = 'easy' | 'optimal' | 'hard';
@@ -35,6 +36,7 @@ export interface ProgressionChange {
   blockId: string;
   exerciseId: string;
   exerciseName: string;
+  isTimed?: boolean;
   effortUsed: EffortRating;
   hasHistory: boolean;
   current: {
@@ -188,6 +190,7 @@ export function computeProgressiveOverload(
     const effort: EffortRating = record?.effort || fallbackEffort;
     const isLowerBodyCompound =
       block.exercise.muscleGroup === 'Piernas' && block.exercise.tier <= 2;
+    const isTimed = isTimedExercise(block.exercise);
     const isBodyweight = block.exercise.equipment === 'Peso Corporal' && block.weightKg === 0;
 
     let nextSets = block.sets;
@@ -212,10 +215,46 @@ export function computeProgressiveOverload(
     } else if (effort === 'hard') {
       // Fue muy duro: mantener carga y dar +15s de recuperación para consolidar
       nextRest = Math.min(240, nextRest + 15);
-      changeParts.push(`mantiene carga, +15s descanso`);
+      changeParts.push(
+        isTimed ? `mantiene tiempo, +15s descanso` : `mantiene carga, +15s descanso`
+      );
       actionType = 'consolidate';
-      reason =
-        'La última referencia fue muy exigente (RIR 0-1). Conviene consolidar peso y repeticiones con algo más de descanso.';
+      reason = isTimed
+        ? 'La última serie isométrica fue muy exigente. Mantén el tiempo objetivo y añade algo más de recuperación.'
+        : 'La última referencia fue muy exigente (RIR 0-1). Conviene consolidar peso y repeticiones con algo más de descanso.';
+    } else if (isTimed) {
+      // Ejercicios isométricos por tiempo (planchas, con o sin lastre)
+      if (effort === 'easy') {
+        if (block.reps < 90) {
+          nextReps = Math.min(120, block.reps + 10);
+          changeParts.push(`+10s (${block.reps}s→${nextReps}s)`);
+          actionType = 'increase_reps';
+          reason =
+            'Buen control isométrico en la última sesión: amplía 10 segundos el tiempo bajo tensión.';
+        } else {
+          nextWeight = roundToPlate(block.weightKg + 2.5);
+          nextReps = 60;
+          changeParts.push(`+${nextWeight - block.weightKg} kg (${block.weightKg}→${nextWeight} kg), tiempo→60s`);
+          actionType = 'increase_weight';
+          reason =
+            'Superaste los 90 segundos con facilidad: añade un ligero lastre (+2.5 kg) y vuelve a 60s de base.';
+        }
+      } else {
+        if (block.reps < 90) {
+          nextReps = Math.min(90, block.reps + 5);
+          changeParts.push(`+5s (${block.reps}s→${nextReps}s)`);
+          actionType = 'increase_reps';
+          reason =
+            'Progresión isométrica gradual: suma 5 segundos manteniendo el core compacto y la pelvis neutra.';
+        } else {
+          nextWeight = roundToPlate(block.weightKg + 2.5);
+          nextReps = 60;
+          changeParts.push(`+2.5 kg (${block.weightKg}→${nextWeight} kg), tiempo→60s`);
+          actionType = 'increase_weight';
+          reason =
+            'Consolidaste los 90 segundos: añade +2.5 kg de lastre y reinicia la progresión en 60s.';
+        }
+      }
     } else if (effort === 'easy') {
       // Sobrado: Progresión agresiva controlada
       if (isBodyweight) {
@@ -290,6 +329,7 @@ export function computeProgressiveOverload(
       blockId: block.id,
       exerciseId: block.exercise.id,
       exerciseName: block.exercise.name,
+      isTimed,
       effortUsed: effort,
       hasHistory: Boolean(record),
       current: {

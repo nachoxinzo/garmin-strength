@@ -94,7 +94,8 @@ export function ProgressionAdviceModal({
     const lines = changes.map((c: ProgressionChange, idx: number) => {
       const curLoad = c.current.weightKg > 0 ? `${c.current.weightKg} kg` : 'Libre';
       const sugLoad = c.suggested.weightKg > 0 ? `${c.suggested.weightKg} kg` : 'Libre';
-      return `${idx + 1}. ${c.exerciseName}\n   Actual: ${c.current.sets}×${c.current.reps} (${curLoad}, ${c.current.restSeconds}s desc.)\n   Sugerido: ${c.suggested.sets}×${c.suggested.reps} (${sugLoad}, ${c.suggested.restSeconds}s desc.) [${c.summary}]\n   Motivo: ${c.reason}`;
+      const unit = c.isTimed ? 's' : '';
+      return `${idx + 1}. ${c.exerciseName}\n   Actual: ${c.current.sets}×${c.current.reps}${unit} (${curLoad}, ${c.current.restSeconds}s desc.)\n   Sugerido: ${c.suggested.sets}×${c.suggested.reps}${unit} (${sugLoad}, ${c.suggested.restSeconds}s desc.) [${c.summary}]\n   Motivo: ${c.reason}`;
     });
     return `${header}\n${lines.join('\n\n')}`;
   }, [changes, routine.name]);
@@ -237,7 +238,11 @@ export function ProgressionAdviceModal({
               Detalle por ejercicio
             </div>
             {changes.map((item) => {
-              const badge = ACTION_BADGES[item.actionType];
+              const badge =
+                item.isTimed && item.actionType === 'increase_reps'
+                  ? { label: 'Subir tiempo', className: ACTION_BADGES.increase_reps.className }
+                  : ACTION_BADGES[item.actionType];
+              const unit = item.isTimed ? 's' : '';
               const isApplied = Boolean(appliedBlockIds[item.blockId]);
               const isChanged =
                 item.current.sets !== item.suggested.sets ||
@@ -270,13 +275,13 @@ export function ProgressionAdviceModal({
 
                       <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
                         <span className="text-muted-foreground font-medium">
-                          Actual: {item.current.sets}&times;{item.current.reps} &bull;{' '}
+                          Actual: {item.current.sets}&times;{item.current.reps}{unit} &bull;{' '}
                           {item.current.weightKg > 0 ? `${item.current.weightKg} kg` : 'Libre'} &bull;{' '}
                           {item.current.restSeconds}s
                         </span>
                         <ArrowRight className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
                         <span className="font-bold text-foreground">
-                          Sugerido: {item.suggested.sets}&times;{item.suggested.reps} &bull;{' '}
+                          Sugerido: {item.suggested.sets}&times;{item.suggested.reps}{unit} &bull;{' '}
                           {item.suggested.weightKg > 0 ? `${item.suggested.weightKg} kg` : 'Libre'} &bull;{' '}
                           {item.suggested.restSeconds}s
                         </span>

@@ -18,7 +18,7 @@ import {
   GarminRecoverySummary,
   SportCategory,
 } from './types';
-import { EXERCISE_CATALOG } from './exercise-catalog';
+import { EXERCISE_CATALOG, isTimedExercise } from './exercise-catalog';
 
 export interface GarminTokensPayload {
   oauth1: any;
@@ -325,16 +325,25 @@ export async function syncRoutineToGarmin(
       block.exercise.garminName
     );
 
-    steps.push({
-      type: 'repeat',
-      times: block.sets,
-      steps: [
-        {
+    const activeStep = isTimedExercise(block.exercise)
+      ? {
+          type: 'interval',
+          time: block.reps,
+          weightKg: block.weightKg,
+          exercise: validEx
+        }
+      : {
           type: 'interval',
           reps: block.reps,
           weightKg: block.weightKg,
           exercise: validEx
-        },
+        };
+
+    steps.push({
+      type: 'repeat',
+      times: block.sets,
+      steps: [
+        activeStep,
         {
           type: 'rest',
           restSeconds: block.restSeconds

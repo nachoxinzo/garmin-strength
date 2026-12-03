@@ -1324,3 +1324,20 @@ export const EXERCISE_CATALOG: CatalogExercise[] = [
     tier: 3
   }
 ];
+
+export const DEFAULT_TIMED_EXERCISE_SECONDS = 45;
+
+/**
+ * Indica si un ejercicio se mide por duración en segundos (p. ej. planchas isométricas)
+ * en lugar de por número de repeticiones.
+ */
+export function isTimedExercise(
+  exercise?: Pick<CatalogExercise, 'id' | 'category'> | null
+): boolean {
+  if (!exercise) return false;
+  return (
+    exercise.category === 'PLANK' ||
+    exercise.id === 'plank' ||
+    exercise.id === 'side_plank'
+  );
+}

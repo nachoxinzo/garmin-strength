@@ -4,8 +4,10 @@ import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Dumbbell, Filter, Layers, Plus, Search, X } from 'lucide-react';
 import {
   CatalogExercise,
+  DEFAULT_TIMED_EXERCISE_SECONDS,
   EquipmentType,
   EXERCISE_CATALOG,
+  isTimedExercise,
   MuscleGroup,
 } from '@/lib/exercise-catalog';
 import { ExerciseLastSessionSets } from '@/lib/last-session-sets';
@@ -243,11 +245,17 @@ export default function LiveAddExerciseModal({
           ) : (
             filteredExercises.map((ex) => {
               const alreadyInSession = existingSet.has(ex.id);
+              const timed = isTimedExercise(ex);
               const initialWeight = getSuggestedInitialWeight(ex);
               const prevDetail = lastSessionSetsMap[ex.id]?.sets?.[0] ||
                 (history[ex.id]
                   ? { weightKg: history[ex.id].lastWeightKg, reps: history[ex.id].lastReps }
                   : null);
+              const initialRepsOrSecs = timed
+                ? prevDetail?.reps && prevDetail.reps >= 10
+                  ? prevDetail.reps
+                  : DEFAULT_TIMED_EXERCISE_SECONDS
+                : repsCount;
 
               return (
                 <div
@@ -276,7 +284,10 @@ export default function LiveAddExerciseModal({
                       </span>
                       {prevDetail && (
                         <span className="text-[11px] tabular-nums">
-                          Última vez: {prevDetail.weightKg}kg &times; {prevDetail.reps}
+                          Última vez:{' '}
+                          {timed
+                            ? `${prevDetail.weightKg > 0 ? `${prevDetail.weightKg}kg × ` : ''}${prevDetail.reps}s`
+                            : `${prevDetail.weightKg}kg × ${prevDetail.reps}`}
                         </span>
                       )}
                     </div>
@@ -287,7 +298,7 @@ export default function LiveAddExerciseModal({
                     onClick={() => {
                       onAddExercise(ex, {
                         sets: setsCount,
-                        reps: repsCount,
+                        reps: initialRepsOrSecs,
                         weightKg: initialWeight,
                         restSeconds,
                       });

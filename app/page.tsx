@@ -64,7 +64,12 @@ import {
   saveLocalTemplate,
   saveLocalTemplatesBatch,
 } from '@/lib/backup-utils';
-import { EXERCISE_CATALOG, CatalogExercise } from '@/lib/exercise-catalog';
+import {
+  EXERCISE_CATALOG,
+  CatalogExercise,
+  DEFAULT_TIMED_EXERCISE_SECONDS,
+  isTimedExercise,
+} from '@/lib/exercise-catalog';
 import { EnrichedExpertExercise } from '@/lib/expert-gym-guide';
 import { downloadAppleWatchCalendarIcs, formatAppleWatchNotesText } from '@/lib/apple-watch-export';
 import { calculateBarbellPlates } from '@/lib/plate-calculator';
@@ -596,13 +601,14 @@ export default function WorkoutStudioPage() {
   };
 
   const addExercise = (exercise: CatalogExercise) => {
+    const timed = isTimedExercise(exercise);
     const newBlock: WorkoutExerciseBlock = {
       id: `b-${Date.now()}`,
       exercise,
       sets: 3,
-      reps: 10,
-      weightKg: 20,
-      restSeconds: 90
+      reps: timed ? DEFAULT_TIMED_EXERCISE_SECONDS : 10,
+      weightKg: timed || exercise.equipment === 'Peso Corporal' ? 0 : 20,
+      restSeconds: timed ? 60 : 90
     };
     setRoutine(prev => ({
       ...prev,
@@ -612,12 +618,18 @@ export default function WorkoutStudioPage() {
   };
 
   const handleAddExpertExercise = (item: EnrichedExpertExercise) => {
+    const timed = isTimedExercise(item.catalogExercise);
+    const repsVal = timed
+      ? item.defaultRepsNumber >= 20
+        ? item.defaultRepsNumber
+        : DEFAULT_TIMED_EXERCISE_SECONDS
+      : item.defaultRepsNumber;
     const newBlock: WorkoutExerciseBlock = {
       id: `b-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       exercise: item.catalogExercise,
       sets: item.recommendedSets,
-      reps: item.defaultRepsNumber,
-      weightKg: 20,
+      reps: repsVal,
+      weightKg: timed || item.catalogExercise.equipment === 'Peso Corporal' ? 0 : 20,
       restSeconds: item.recommendedRestSeconds
     };
     setRoutine(prev => ({
@@ -626,7 +638,7 @@ export default function WorkoutStudioPage() {
     }));
     setStatusMessage({
       type: 'success',
-      text: `"${item.catalogExercise.name}" añadido a tu sesión (${item.recommendedSets}×${item.defaultRepsNumber} reps · ${item.recommendedRestSeconds}s descanso).`
+      text: `"${item.catalogExercise.name}" añadido a tu sesión (${item.recommendedSets}×${repsVal}${timed ? 's' : ' reps'} · ${item.recommendedRestSeconds}s descanso).`
     });
   };
 
@@ -2417,36 +2429,61 @@ export default function WorkoutStudioPage() {
                       </div>
                     </div>
 
-                    {/* Repeticiones */}
-                    <div className="bg-muted/30 p-3.5 rounded-xl border border-border/60">
-                      <label className="block text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mb-2">
-                        Reps objetivo
-                      </label>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => updateBlock(index, { reps: Math.max(1, block.reps - 1) })}
-                          className="w-9 h-9 rounded-lg bg-card border border-border/60 text-foreground flex items-center justify-center hover:bg-muted/50 transition-all duration-200 active:scale-95"
-                          aria-label="Reducir repeticiones"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <input
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={block.reps}
-                          onChange={e => updateBlock(index, { reps: Math.max(1, parseInt(e.target.value) || 1) })}
-                          className="w-full text-center font-semibold text-foreground bg-transparent text-base tabular-nums"
-                        />
-                        <button
-                          onClick={() => updateBlock(index, { reps: block.reps + 1 })}
-                          className="w-9 h-9 rounded-lg bg-card border border-border/60 text-foreground flex items-center justify-center hover:bg-muted/50 transition-all duration-200 active:scale-95"
-                          aria-label="Aumentar repeticiones"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
+                    {/* Repeticiones o Duración en segundos (para planchas isométricas) */}
+                    {(() => {
+                      const isTimed = isTimedExercise(block.exercise);
+                      return (
+                        <div className="bg-muted/30 p-3.5 rounded-xl border border-border/60">
+                          <label className="block text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mb-2">
+                            {isTimed ? 'Tiempo (seg)' : 'Reps objetivo'}
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() =>
+                                updateBlock(index, {
+                                  reps: isTimed
+                                    ? Math.max(5, block.reps - 5)
+                                    : Math.max(1, block.reps - 1),
+                                })
+                              }
+                              className="w-9 h-9 rounded-lg bg-card border border-border/60 text-foreground flex items-center justify-center hover:bg-muted/50 transition-all duration-200 active:scale-95"
+                              aria-label={isTimed ? 'Reducir tiempo' : 'Reducir repeticiones'}
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <input
+                              type="number"
+                              min={isTimed ? 5 : 1}
+                              max={isTimed ? 600 : 100}
+                              step={isTimed ? 5 : 1}
+                              value={block.reps}
+                              onChange={e =>
+                                updateBlock(index, {
+                                  reps: Math.max(
+                                    isTimed ? 5 : 1,
+                                    parseInt(e.target.value) || (isTimed ? 5 : 1)
+                                  ),
+                                })
+                              }
+                              className="w-full text-center font-semibold text-foreground bg-transparent text-base tabular-nums"
+                            />
+                            <button
+                              onClick={() =>
+                                updateBlock(index, {
+                                  reps: isTimed
+                                    ? Math.min(600, block.reps + 5)
+                                    : block.reps + 1,
+                                })
+                              }
+                              className="w-9 h-9 rounded-lg bg-card border border-border/60 text-foreground flex items-center justify-center hover:bg-muted/50 transition-all duration-200 active:scale-95"
+                              aria-label={isTimed ? 'Aumentar tiempo' : 'Aumentar repeticiones'}
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Carga / Peso en kg con sugerencia de Hevy y ajuste ágil */}
                     <div className="bg-muted/30 p-3.5 rounded-xl border border-border/60">
@@ -3741,6 +3778,8 @@ export default function WorkoutStudioPage() {
         routine={routine}
         onClose={() => setIsProgressionModalOpen(false)}
         onApplySingle={(blockId, suggested, exerciseName) => {
+          const targetBlock = routine.blocks.find((b) => b.id === blockId);
+          const timed = isTimedExercise(targetBlock?.exercise);
           setRoutine((prev) => ({
             ...prev,
             blocks: prev.blocks.map((b) =>
@@ -3757,7 +3796,7 @@ export default function WorkoutStudioPage() {
           }));
           setStatusMessage({
             type: 'success',
-            text: `Sugerencia aplicada en "${exerciseName}": ${suggested.sets}×${suggested.reps} · ${suggested.weightKg} kg.`,
+            text: `Sugerencia aplicada en "${exerciseName}": ${suggested.sets}×${suggested.reps}${timed ? 's' : ''} · ${suggested.weightKg} kg.`,
           });
         }}
         onApplyAll={(updatedRoutine, count) => {

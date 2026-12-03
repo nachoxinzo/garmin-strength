@@ -1,4 +1,5 @@
 import { Encoder, Profile } from '@garmin/fitsdk';
+import { isTimedExercise } from './exercise-catalog';
 import { StrengthRoutine } from './types';
 
 // Mapeo completo entre categorías de Garmin Connect y los IDs numéricos del FIT SDK
@@ -114,14 +115,15 @@ export function generateFitWorkout(routine: StrengthRoutine): Uint8Array {
   routine.blocks.forEach((block) => {
     const catId = FIT_CATEGORY_MAP[block.exercise.category] ?? 0;
     const exId = resolveFitExerciseNameId(block.exercise.category, block.exercise.garminName);
+    const timed = isTimedExercise(block.exercise);
 
     for (let s = 1; s <= block.sets; s++) {
       // Paso activo
       flatSteps.push({
         stepName: `${block.exercise.name.slice(0, 9)} S${s}`.slice(0, 16),
         intensity: 'active',
-        durationType: 'reps',
-        durationValue: block.reps,
+        durationType: timed ? 'time' : 'reps',
+        durationValue: timed ? block.reps * 1000 : block.reps,
         exerciseCategory: catId,
         exerciseName: exId,
         exerciseWeight: block.weightKg

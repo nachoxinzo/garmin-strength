@@ -23,6 +23,7 @@ import {
   Shuffle,
   SkipForward,
   Sparkles,
+  Square,
   Target,
   Timer,
   Trash2,
@@ -32,7 +33,7 @@ import {
   VolumeX
 } from 'lucide-react';
 import { StrengthRoutine } from '@/lib/types';
-import { CatalogExercise } from '@/lib/exercise-catalog';
+import { CatalogExercise, isTimedExercise } from '@/lib/exercise-catalog';
 import { loadGarminWellnessSnapshot } from '@/lib/garmin-wellness-client';
 import {
   DbWorkoutLog,
@@ -110,6 +111,19 @@ interface LiveExerciseState {
   supersetGroupId?: string;
   sets: LiveSetRow[];
   effort: EffortRating;
+}
+
+interface ActiveTimedSetState {
+  exIndex: number;
+  setIndex: number;
+  exerciseName: string;
+  setNumber: number;
+  phase: 'prep' | 'active';
+  targetSeconds: number;
+  phaseEndsAtMs: number;
+  activeStartedAtMs: number | null;
+  remainingSeconds: number;
+  elapsedHoldSeconds: number;
 }
 
 interface LiveTrackerTabProps {
@@ -234,14 +248,16 @@ export function LiveTrackerTab({
   const [editingRestExIndex, setEditingRestExIndex] = useState<number | null>(null);
   const [swappingExIndex, setSwappingExIndex] = useState<number | null>(null);
   const [isAddExerciseModalOpen, setIsAddExerciseModalOpen] = useState(false);
+  const [activeTimedSet, setActiveTimedSet] = useState<ActiveTimedSetState | null>(null);
   const skipNextRoutineSyncRef = useRef(false);
   const hasHydratedSessionRef = useRef(false);
   const lastRestBeepSecondRef = useRef<number | null>(null);
+  const lastTimedBeepSecondRef = useRef<number | null>(null);
   const lastNotifSecondRef = useRef<number | null>(null);
   const finishCtaRef = useRef<HTMLDivElement | null>(null);
 
-  // Mantener pantalla encendida mientras el entreno está activo o el modo OLED de descanso está abierto
-  useWakeLock((isSessionActive && !isFinished) || (isRestRunning && isOledRestMode));
+  // Mantener pantalla encendida mientras el entreno está activo, en modo OLED o cronometrando plancha
+  useWakeLock((isSessionActive && !isFinished) || (isRestRunning && isOledRestMode) || activeTimedSet !== null);
 
   // Cargar historial previo, estado de notificaciones y notas técnicas
   useEffect(() => {
@@ -489,11 +505,12 @@ export function LiveTrackerTab({
     let volumeKg = 0;
 
     for (const ex of liveExercises) {
+      const timed = isTimedExercise(ex.exercise);
       for (const s of ex.sets) {
         totalSets += 1;
         if (s.completed) {
           completedSets += 1;
-          volumeKg += s.weightKg * s.reps;
+          volumeKg += timed ? s.weightKg : s.weightKg * s.reps;
         }
       }
     }
@@ -532,6 +549,218 @@ export function LiveTrackerTab({
     }
   };
 
+  const completeTimedSetAndLaunchRest = (
+    exIndex: number,
+    setIndex: number,
+    heldSeconds: number
+  ) => {
+    const targetExercise = liveExercises[exIndex];
+    const targetSet = targetExercise?.sets[setIndex];
+    setActiveTimedSet(null);
+    lastTimedBeepSecondRef.current = null;
+    if (!targetExercise || !targetSet) return;
+
+    const finalSeconds = Math.max(1, Math.round(heldSeconds));
+
+    setLiveExercises((prev) =>
+      prev.map((ex, eIdx) => {
+        if (eIdx !== exIndex) return ex;
+        return {
+          ...ex,
+          sets: ex.sets.map((s, sIdx) =>
+            sIdx === setIndex
+              ? { ...s, reps: finalSeconds, completed: true, prType: undefined }
+              : s
+          ),
+        };
+      })
+    );
+
+    if (soundEnabled) {
+      playRestBeep(1046, 0.3);
+    }
+    triggerVibration([150, 80, 200]);
+
+    const isLastExerciseSet =
+      exIndex === liveExercises.length - 1 && setIndex === targetExercise.sets.length - 1;
+    const remainingIncompleteOther = liveExercises.some((ex, eIdx) =>
+      ex.sets.some((s, sIdx) => !(eIdx === exIndex && sIdx === setIndex) && !s.completed)
+    );
+    const completesFinalWorkoutSet = isLastExerciseSet || !remainingIncompleteOther;
+
+    if (completesFinalWorkoutSet) {
+      stopRestTimer();
+      setTimeout(() => {
+        finishCtaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+    } else {
+      const restSecs = targetExercise.restSeconds ?? 90;
+      if (restSecs > 0) {
+        lastRestBeepSecondRef.current = null;
+        lastNotifSecondRef.current = restSecs;
+        setRestExerciseName(targetExercise.exercise.name);
+        setRestTotal(restSecs);
+        setRestRemaining(restSecs);
+        setRestEndsAtMs(Date.now() + restSecs * 1000);
+        setIsRestRunning(true);
+        startLockScreenMediaSession(targetExercise.exercise.name, restSecs, restSecs, stopRestTimer);
+        if (lockScreenAlertsEnabled) {
+          void showOrUpdateRestNotification({
+            exerciseName: targetExercise.exercise.name,
+            remainingSeconds: restSecs,
+            totalSeconds: restSecs,
+          });
+        }
+      }
+    }
+  };
+
+  // Tick de preparación (3-2-1) y cuenta atrás de ejercicios isométricos por tiempo (planchas)
+  useEffect(() => {
+    if (!activeTimedSet) return;
+
+    const tickTimed = () => {
+      const now = Date.now();
+      if (activeTimedSet.phase === 'prep') {
+        const rem = Math.max(0, Math.ceil((activeTimedSet.phaseEndsAtMs - now) / 1000));
+        if (rem <= 0) {
+          lastTimedBeepSecondRef.current = null;
+          if (soundEnabled) playRestBeep(1046, 0.22);
+          triggerVibration([150]);
+          setActiveTimedSet((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  phase: 'active',
+                  activeStartedAtMs: now,
+                  phaseEndsAtMs: now + prev.targetSeconds * 1000,
+                  remainingSeconds: prev.targetSeconds,
+                  elapsedHoldSeconds: 0,
+                }
+              : null
+          );
+          return;
+        }
+        if (rem !== lastTimedBeepSecondRef.current) {
+          lastTimedBeepSecondRef.current = rem;
+          if (soundEnabled) playRestBeep(660, 0.1);
+          setActiveTimedSet((prev) => (prev ? { ...prev, remainingSeconds: rem } : null));
+        }
+        return;
+      }
+
+      // Fase activa de ejecución
+      const rem = Math.max(0, Math.ceil((activeTimedSet.phaseEndsAtMs - now) / 1000));
+      const held = Math.max(
+        0,
+        Math.floor((now - (activeTimedSet.activeStartedAtMs ?? now)) / 1000)
+      );
+      if (rem <= 0) {
+        completeTimedSetAndLaunchRest(
+          activeTimedSet.exIndex,
+          activeTimedSet.setIndex,
+          activeTimedSet.targetSeconds
+        );
+        return;
+      }
+
+      if (rem <= 3 && soundEnabled && lastTimedBeepSecondRef.current !== rem) {
+        lastTimedBeepSecondRef.current = rem;
+        playRestBeep(660, 0.1);
+      }
+
+      setActiveTimedSet((prev) =>
+        prev
+          ? {
+              ...prev,
+              remainingSeconds: rem,
+              elapsedHoldSeconds: held,
+            }
+          : null
+      );
+    };
+
+    const interval = setInterval(tickTimed, 200);
+    return () => clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTimedSet, soundEnabled, lockScreenAlertsEnabled]);
+
+  const handleStartTimedSet = (exIndex: number, setIndex: number) => {
+    const targetExercise = liveExercises[exIndex];
+    const targetSet = targetExercise?.sets[setIndex];
+    if (!targetExercise || !targetSet) return;
+
+    if (!isSessionActive) {
+      const now = Date.now();
+      setIsSessionActive(true);
+      setIsPaused(false);
+      setIsFinished(false);
+      setAccumulatedElapsedMs(0);
+      setRunningSinceMs(now);
+      setActiveRoutineMeta({ id: routine.id, name: routine.name });
+    }
+
+    stopRestTimer();
+    const workingSetNumber = targetExercise.sets
+      .slice(0, setIndex + 1)
+      .filter((s) => !s.isWarmup).length;
+    const targetSeconds = Math.max(5, targetSet.reps || 45);
+    const now = Date.now();
+
+    lastTimedBeepSecondRef.current = 3;
+    if (soundEnabled) playRestBeep(660, 0.1);
+
+    setActiveTimedSet({
+      exIndex,
+      setIndex,
+      exerciseName: targetExercise.exercise.name,
+      setNumber: Math.max(1, workingSetNumber),
+      phase: 'prep',
+      targetSeconds,
+      phaseEndsAtMs: now + 3000,
+      activeStartedAtMs: null,
+      remainingSeconds: 3,
+      elapsedHoldSeconds: 0,
+    });
+  };
+
+  const handleSkipTimedPrep = () => {
+    if (!activeTimedSet || activeTimedSet.phase !== 'prep') return;
+    const now = Date.now();
+    lastTimedBeepSecondRef.current = null;
+    if (soundEnabled) playRestBeep(1046, 0.2);
+    triggerVibration([120]);
+    setActiveTimedSet((prev) =>
+      prev
+        ? {
+            ...prev,
+            phase: 'active',
+            activeStartedAtMs: now,
+            phaseEndsAtMs: now + prev.targetSeconds * 1000,
+            remainingSeconds: prev.targetSeconds,
+            elapsedHoldSeconds: 0,
+          }
+        : null
+    );
+  };
+
+  const handleStopTimedSetEarly = () => {
+    if (!activeTimedSet || activeTimedSet.phase !== 'active') return;
+    const held = Math.max(
+      1,
+      Math.min(
+        activeTimedSet.targetSeconds,
+        Math.round((Date.now() - (activeTimedSet.activeStartedAtMs ?? Date.now())) / 1000)
+      )
+    );
+    completeTimedSetAndLaunchRest(activeTimedSet.exIndex, activeTimedSet.setIndex, held);
+  };
+
+  const handleCancelTimedSet = () => {
+    setActiveTimedSet(null);
+    lastTimedBeepSecondRef.current = null;
+  };
+
   const handleToggleLockScreenAlerts = async () => {
     if (notifPermission === 'unsupported') return;
     if (notifPermission === 'granted') {
@@ -552,6 +781,8 @@ export function LiveTrackerTab({
   const handleResetSession = () => {
     clearActiveLiveSession();
     stopRestTimer();
+    setActiveTimedSet(null);
+    lastTimedBeepSecondRef.current = null;
     setIsSessionActive(false);
     setIsPaused(false);
     setAccumulatedElapsedMs(0);
@@ -911,6 +1142,8 @@ export function LiveTrackerTab({
 
     clearActiveLiveSession();
     stopRestTimer();
+    setActiveTimedSet(null);
+    lastTimedBeepSecondRef.current = null;
     setIsSessionActive(false);
     setIsPaused(false);
     setRunningSinceMs(null);
@@ -924,14 +1157,21 @@ export function LiveTrackerTab({
     let easyCount = 0;
     let hardCount = 0;
     const completedLogsToPersist: DbWorkoutLog[] = [];
+    const timedKeySet = new Set<string>();
     const nowIso = new Date().toISOString();
 
     for (const ex of liveExercises) {
       const doneSets = ex.sets.filter((s) => s.completed && !s.isWarmup);
       if (doneSets.length === 0) continue;
+      const timed = isTimedExercise(ex.exercise);
 
       doneSets.forEach((s, sIdx) => {
         if (s.reps > 0) {
+          if (timed) {
+            timedKeySet.add(
+              `${nowIso.slice(0, 10)}|${ex.exercise.name.trim().toLowerCase()}|${sIdx}`
+            );
+          }
           completedLogsToPersist.push({
             workout_title: routine.name || 'Entreno en Vivo',
             performed_at: nowIso,
@@ -1017,7 +1257,13 @@ export function LiveTrackerTab({
             const t = `"${(r.workout_title || 'Entreno en Vivo').replace(/"/g, '""')}"`;
             const d = `"${r.performed_at}"`;
             const exName = `"${r.exercise_title.replace(/"/g, '""')}"`;
-            return `${t},${d},${d},"",${exName},,"",${r.set_index},"normal",${r.weight_kg || 0},${r.reps || 0},,,,`;
+            const rowKey = `${r.performed_at.slice(0, 10)}|${r.exercise_title
+              .trim()
+              .toLowerCase()}|${r.set_index}`;
+            const isTimedRow = timedKeySet.has(rowKey);
+            const repsVal = isTimedRow ? 0 : r.reps || 0;
+            const durationVal = isTimedRow ? r.reps || 0 : '';
+            return `${t},${d},${d},"",${exName},,"",${r.set_index},"normal",${r.weight_kg || 0},${repsVal},,${durationVal},`;
           });
           const baseLines =
             currentCsv.trim().length > 0 ? currentCsv.trim().split(/\r?\n/) : [header];
@@ -1756,123 +2002,210 @@ export function LiveTrackerTab({
               })()}
 
               {/* Tabla de Series Interactiva */}
-              <div className="space-y-2">
-                <div className="grid grid-cols-12 gap-2 px-2 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
-                  <div className="col-span-2 text-center">Serie</div>
-                  <div className="col-span-3 text-center">Anterior</div>
-                  <div className="col-span-3 text-center">Kg</div>
-                  <div className="col-span-2 text-center">Reps</div>
-                  <div className="col-span-2 text-center">Hecho</div>
-                </div>
+              {(() => {
+                const isTimed = isTimedExercise(ex.exercise);
+                return (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-12 gap-2 px-2 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                      <div className="col-span-2 text-center">Serie</div>
+                      <div className="col-span-3 text-center">Anterior</div>
+                      <div className="col-span-3 text-center">Kg</div>
+                      <div className="col-span-2 text-center">{isTimed ? 'Seg' : 'Reps'}</div>
+                      <div className="col-span-2 text-center">{isTimed ? 'Tiempo' : 'Hecho'}</div>
+                    </div>
 
-                {ex.sets.map((setRow, setIndex) => {
-                  const workingSetNumber = ex.sets.slice(0, setIndex + 1).filter((s) => !s.isWarmup).length;
-                  const prevSet = !setRow.isWarmup
-                    ? lookupLastSessionSet(lastSessionSetsMap, ex.exercise, workingSetNumber, prevRecord)
-                    : null;
-                  return (
-                  <div
-                    key={setRow.id}
-                    className={`grid grid-cols-12 gap-2 items-center p-2 rounded-xl border transition-all duration-300 ${
-                      setRow.prType
-                        ? 'bg-amber-500/15 border-amber-500/50 ring-2 ring-amber-400/40 shadow-sm'
-                        : setRow.completed
-                        ? 'bg-emerald-500/10 border-emerald-500/35'
-                        : setRow.isWarmup
-                        ? 'bg-amber-500/10 border-amber-500/30'
-                        : 'bg-muted/25 border-border/60 hover:bg-muted/40'
-                    }`}
-                  >
-                    <div className="col-span-2 flex items-center justify-center gap-1">
-                      <span
-                        className={`px-1.5 min-w-[28px] h-7 rounded-lg border text-[10px] font-bold flex items-center justify-center tabular-nums ${
-                          setRow.prType
-                            ? 'bg-amber-500 border-amber-400 text-white animate-pulse'
-                            : setRow.isWarmup
-                            ? 'bg-amber-100 border-amber-300 text-amber-800'
-                            : 'bg-card border-border/60 text-foreground text-xs'
-                        }`}
-                        title={setRow.prType ? '¡Nuevo PR!' : setRow.isWarmup ? 'Serie de calentamiento' : undefined}
-                      >
-                        {setRow.prType ? <Trophy className="w-3.5 h-3.5" /> : setRow.isWarmup ? 'Calentamiento' : workingSetNumber}
-                      </span>
-                      {ex.sets.length > 1 && !setRow.completed && (
-                        <button
-                          type="button"
-                          onClick={() => removeSetFromExercise(exIndex, setIndex)}
-                          title="Eliminar serie"
-                          className="p-1 text-muted-foreground hover:text-rose-600 transition-colors"
+                    {ex.sets.map((setRow, setIndex) => {
+                      const workingSetNumber = ex.sets
+                        .slice(0, setIndex + 1)
+                        .filter((s) => !s.isWarmup).length;
+                      const prevSet = !setRow.isWarmup
+                        ? lookupLastSessionSet(
+                            lastSessionSetsMap,
+                            ex.exercise,
+                            workingSetNumber,
+                            prevRecord
+                          )
+                        : null;
+                      const isThisSetTiming =
+                        activeTimedSet !== null &&
+                        activeTimedSet.exIndex === exIndex &&
+                        activeTimedSet.setIndex === setIndex;
+                      const prevLabel = prevSet
+                        ? isTimed
+                          ? `${prevSet.weightKg > 0 ? `${prevSet.weightKg}kg × ` : ''}${prevSet.reps}s`
+                          : `${prevSet.weightKg}kg × ${prevSet.reps}`
+                        : null;
+
+                      return (
+                        <div
+                          key={setRow.id}
+                          className={`grid grid-cols-12 gap-2 items-center p-2 rounded-xl border transition-all duration-300 ${
+                            isThisSetTiming
+                              ? 'bg-blue-500/10 border-blue-500/50 ring-2 ring-blue-400/35 shadow-sm'
+                              : setRow.prType
+                              ? 'bg-amber-500/15 border-amber-500/50 ring-2 ring-amber-400/40 shadow-sm'
+                              : setRow.completed
+                              ? 'bg-emerald-500/10 border-emerald-500/35'
+                              : setRow.isWarmup
+                              ? 'bg-amber-500/10 border-amber-500/30'
+                              : 'bg-muted/25 border-border/60 hover:bg-muted/40'
+                          }`}
                         >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
+                          <div className="col-span-2 flex items-center justify-center gap-1">
+                            <span
+                              className={`px-1.5 min-w-[28px] h-7 rounded-lg border text-[10px] font-bold flex items-center justify-center tabular-nums ${
+                                setRow.prType
+                                  ? 'bg-amber-500 border-amber-400 text-white animate-pulse'
+                                  : setRow.isWarmup
+                                  ? 'bg-amber-100 border-amber-300 text-amber-800'
+                                  : 'bg-card border-border/60 text-foreground text-xs'
+                              }`}
+                              title={
+                                setRow.prType
+                                  ? '¡Nuevo PR!'
+                                  : setRow.isWarmup
+                                  ? 'Serie de calentamiento'
+                                  : undefined
+                              }
+                            >
+                              {setRow.prType ? (
+                                <Trophy className="w-3.5 h-3.5" />
+                              ) : setRow.isWarmup ? (
+                                'Calentamiento'
+                              ) : (
+                                workingSetNumber
+                              )}
+                            </span>
+                            {ex.sets.length > 1 && !setRow.completed && !isThisSetTiming && (
+                              <button
+                                type="button"
+                                onClick={() => removeSetFromExercise(exIndex, setIndex)}
+                                title="Eliminar serie"
+                                className="p-1 text-muted-foreground hover:text-rose-600 transition-colors"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
 
-                    <div className="col-span-3 text-center text-xs text-muted-foreground font-medium tabular-nums">
-                      {setRow.isWarmup ? (
-                        <span>Calent.</span>
-                      ) : prevSet ? (
-                        setRow.completed ? (
-                          <span>{prevSet.weightKg}kg &times; {prevSet.reps}</span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              updateSetField(exIndex, setIndex, 'weightKg', prevSet.weightKg);
-                              updateSetField(exIndex, setIndex, 'reps', prevSet.reps);
-                            }}
-                            title="Aplicar peso y repeticiones de tu última serie"
-                            className="px-1.5 py-1 rounded-md hover:bg-muted hover:text-foreground transition-colors tabular-nums"
-                          >
-                            {prevSet.weightKg}kg &times; {prevSet.reps}
-                          </button>
-                        )
-                      ) : (
-                        '—'
-                      )}
-                    </div>
+                          <div className="col-span-3 text-center text-xs text-muted-foreground font-medium tabular-nums">
+                            {setRow.isWarmup ? (
+                              <span>Calent.</span>
+                            ) : prevSet && prevLabel ? (
+                              setRow.completed ? (
+                                <span>{prevLabel}</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    updateSetField(exIndex, setIndex, 'weightKg', prevSet.weightKg);
+                                    updateSetField(exIndex, setIndex, 'reps', prevSet.reps);
+                                  }}
+                                  title={
+                                    isTimed
+                                      ? 'Aplicar peso y tiempo de tu última serie'
+                                      : 'Aplicar peso y repeticiones de tu última serie'
+                                  }
+                                  className="px-1.5 py-1 rounded-md hover:bg-muted hover:text-foreground transition-colors tabular-nums"
+                                >
+                                  {prevLabel}
+                                </button>
+                              )
+                            ) : (
+                              '—'
+                            )}
+                          </div>
 
-                    <div className="col-span-3">
-                      <NumericInput
-                        value={setRow.weightKg}
-                        onChange={(val) => updateSetField(exIndex, setIndex, 'weightKg', val)}
-                        allowDecimal
-                        min={0}
-                        max={1000}
-                        ariaLabel="Peso en kilogramos"
-                        className="w-full min-h-[38px] text-center font-bold text-foreground bg-card border border-border/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                      />
-                    </div>
+                          <div className="col-span-3">
+                            <NumericInput
+                              value={setRow.weightKg}
+                              onChange={(val) => updateSetField(exIndex, setIndex, 'weightKg', val)}
+                              allowDecimal
+                              min={0}
+                              max={1000}
+                              ariaLabel={
+                                isTimed ? 'Lastre adicional en kilogramos' : 'Peso en kilogramos'
+                              }
+                              className="w-full min-h-[38px] text-center font-bold text-foreground bg-card border border-border/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                            />
+                          </div>
 
-                    <div className="col-span-2">
-                      <NumericInput
-                        value={setRow.reps}
-                        onChange={(val) => updateSetField(exIndex, setIndex, 'reps', val)}
-                        min={0}
-                        max={500}
-                        ariaLabel="Repeticiones"
-                        className="w-full min-h-[38px] text-center font-bold text-foreground bg-card border border-border/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                      />
-                    </div>
+                          <div className="col-span-2">
+                            <NumericInput
+                              value={setRow.reps}
+                              onChange={(val) => updateSetField(exIndex, setIndex, 'reps', val)}
+                              min={isTimed ? 5 : 0}
+                              max={600}
+                              ariaLabel={isTimed ? 'Tiempo objetivo en segundos' : 'Repeticiones'}
+                              className="w-full min-h-[38px] text-center font-bold text-foreground bg-card border border-border/70 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                            />
+                          </div>
 
-                    <div className="col-span-2 flex justify-center">
-                      <button
-                        type="button"
-                        onClick={() => toggleSetCompleted(exIndex, setIndex)}
-                        aria-label="Marcar serie como realizada"
-                        className={`saas-btn w-10 h-10 rounded-xl flex items-center justify-center border transition-all ${
-                          setRow.completed
-                            ? 'bg-emerald-600 border-emerald-600 text-white shadow-sm'
-                            : 'bg-card border-border/80 text-muted-foreground hover:border-emerald-400 hover:text-emerald-600'
-                        }`}
-                      >
-                        <Check className="w-5 h-5" strokeWidth={2.5} />
-                      </button>
-                    </div>
+                          <div className="col-span-2 flex justify-center">
+                            {isTimed ? (
+                              isThisSetTiming && activeTimedSet ? (
+                                activeTimedSet.phase === 'prep' ? (
+                                  <button
+                                    type="button"
+                                    onClick={handleSkipTimedPrep}
+                                    title="Empezar cuenta atrás ahora"
+                                    className="saas-btn min-h-[40px] px-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold tabular-nums inline-flex items-center justify-center shadow-xs"
+                                  >
+                                    {activeTimedSet.remainingSeconds}s
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={handleStopTimedSetEarly}
+                                    title="Parar y guardar tiempo aguantado"
+                                    className="saas-btn min-h-[40px] px-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold tabular-nums inline-flex items-center justify-center gap-1 shadow-xs"
+                                  >
+                                    <Square className="w-3 h-3 fill-current" />
+                                    <span>{activeTimedSet.remainingSeconds}s</span>
+                                  </button>
+                                )
+                              ) : setRow.completed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSetCompleted(exIndex, setIndex)}
+                                  aria-label="Serie de plancha completada (pulsar para desmarcar)"
+                                  title="Completada (pulsar para desmarcar)"
+                                  className="saas-btn w-10 h-10 rounded-xl flex items-center justify-center border bg-emerald-600 border-emerald-600 text-white shadow-sm transition-all"
+                                >
+                                  <Check className="w-5 h-5" strokeWidth={2.5} />
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartTimedSet(exIndex, setIndex)}
+                                  aria-label={`Iniciar plancha serie ${workingSetNumber}`}
+                                  className="saas-btn min-h-[40px] px-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1 shadow-xs transition-all"
+                                >
+                                  <Play className="w-3 h-3 fill-current" />
+                                  <span>Inicio</span>
+                                </button>
+                              )
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => toggleSetCompleted(exIndex, setIndex)}
+                                aria-label="Marcar serie como realizada"
+                                className={`saas-btn w-10 h-10 rounded-xl flex items-center justify-center border transition-all ${
+                                  setRow.completed
+                                    ? 'bg-emerald-600 border-emerald-600 text-white shadow-sm'
+                                    : 'bg-card border-border/80 text-muted-foreground hover:border-emerald-400 hover:text-emerald-600'
+                                }`}
+                              >
+                                <Check className="w-5 h-5" strokeWidth={2.5} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                  );
-                })}
-              </div>
+                );
+              })()}
 
               {/* Pie del ejercicio: Añadir serie + Rampa Calentamiento + Selector de dificultad */}
               <div className="pt-2 border-t border-border/60 flex flex-wrap items-center justify-between gap-3">
@@ -1970,8 +2303,91 @@ export function LiveTrackerTab({
         </div>
       )}
 
+      {/* Barra Flotante de Plancha / Ejercicio por Tiempo Activo */}
+      {activeTimedSet && (
+        <div className="fixed bottom-4 left-4 right-4 z-40 max-w-md mx-auto bg-slate-900 text-white rounded-2xl p-4 shadow-2xl border border-slate-700 animate-in fade-in slide-in-from-bottom-4 duration-200">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                  activeTimedSet.phase === 'prep'
+                    ? 'bg-amber-500/20 border-amber-400/40 text-amber-400'
+                    : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-400'
+                }`}
+              >
+                <Timer className="w-5 h-5 animate-pulse" />
+              </div>
+              <div className="min-w-0">
+                <div
+                  className={`text-[11px] font-bold uppercase tracking-wider truncate ${
+                    activeTimedSet.phase === 'prep' ? 'text-amber-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {activeTimedSet.phase === 'prep'
+                    ? `Prepárate · Serie ${activeTimedSet.setNumber}`
+                    : `Aguantando · Serie ${activeTimedSet.setNumber}`}
+                </div>
+                <div className="text-2xl font-mono font-black tabular-nums">
+                  {activeTimedSet.phase === 'prep'
+                    ? `${activeTimedSet.remainingSeconds}s`
+                    : formatDuration(activeTimedSet.remainingSeconds)}
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">
+                  {activeTimedSet.exerciseName}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {activeTimedSet.phase === 'prep' ? (
+                <button
+                  type="button"
+                  onClick={handleSkipTimedPrep}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Empezar ya</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleStopTimedSetEarly}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 tabular-nums"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <span>Parar ({activeTimedSet.elapsedHoldSeconds}s)</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleCancelTimedSet}
+                className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+
+          {activeTimedSet.phase === 'active' && activeTimedSet.targetSeconds > 0 && (
+            <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden mt-3">
+              <div
+                className="h-full bg-emerald-500 transition-all duration-200 ease-linear"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      (activeTimedSet.remainingSeconds / activeTimedSet.targetSeconds) * 100
+                    )
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Barra Flotante del Temporizador de Descanso Automático */}
-      {isRestRunning && restRemaining > 0 && (
+      {!activeTimedSet && isRestRunning && restRemaining > 0 && (
         <div className="fixed bottom-4 left-4 right-4 z-40 max-w-md mx-auto bg-slate-900 text-white rounded-2xl p-4 shadow-2xl border border-slate-700 animate-in fade-in slide-in-from-bottom-4 duration-200">
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">

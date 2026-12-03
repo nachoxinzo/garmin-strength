@@ -1,4 +1,4 @@
-import { CatalogExercise } from './exercise-catalog';
+import { CatalogExercise, isTimedExercise } from './exercise-catalog';
 import { mapHevyToGarminCatalog } from './hevy-mapper';
 import {
   ExerciseProgressRecord,
@@ -122,6 +122,7 @@ export function buildLastSessionSetsMap(
       const setTypeCol = headers.indexOf('set_type');
       const weightCol = headers.indexOf('weight_kg');
       const repsCol = headers.indexOf('reps');
+      const durationCol = headers.indexOf('duration_seconds');
 
       if (exTitleIdx !== -1) {
         for (let i = 1; i < lines.length; i++) {
@@ -134,8 +135,13 @@ export function buildLastSessionSetsMap(
           if (setType === 'warmup') continue;
 
           const weightKg = weightCol !== -1 ? parseFloat(cols[weightCol]) || 0 : 0;
-          const reps = repsCol !== -1 ? parseInt(cols[repsCol], 10) || 0 : 0;
-          if (reps <= 0 && weightKg <= 0) continue;
+          const rawReps = repsCol !== -1 ? parseInt(cols[repsCol], 10) || 0 : 0;
+          const rawDuration =
+            durationCol !== -1 ? Math.round(parseFloat(cols[durationCol]) || 0) : 0;
+          const mapped = mapHevyToGarminCatalog(exerciseTitle);
+          const timed = isTimedExercise(mapped);
+          const effectiveValue = timed ? (rawDuration > 0 ? rawDuration : rawReps) : rawReps;
+          if (effectiveValue <= 0 && weightKg <= 0) continue;
 
           const rawStartTime = startTimeIdx !== -1 ? cols[startTimeIdx]?.trim() || '' : '';
           const workoutTitle = titleIdx !== -1 ? cols[titleIdx]?.trim() || '' : '';
@@ -144,7 +150,6 @@ export function buildLastSessionSetsMap(
           const rawSetIndex =
             setIdxCol !== -1 ? parseInt(cols[setIdxCol], 10) || i : i;
 
-          const mapped = mapHevyToGarminCatalog(exerciseTitle);
           const keys = [`name:${normalizeNameKey(exerciseTitle)}`];
           if (mapped && !mapped.id.startsWith('custom_')) {
             keys.unshift(mapped.id);
@@ -165,7 +170,7 @@ export function buildLastSessionSetsMap(
               rawSetIndex,
               order: i,
               weightKg: Math.round(weightKg * 10) / 10,
-              reps,
+              reps: effectiveValue,
             });
           }
         }
