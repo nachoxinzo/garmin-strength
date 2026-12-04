@@ -1655,7 +1655,13 @@ export default function WorkoutStudioPage() {
         )}
 
         {currentMainTab === 'summary' ? (
-          <SummaryTab onNavigateToLive={() => setCurrentMainTab('live')} />
+          <SummaryTab
+            onNavigateToLive={() => setCurrentMainTab('live')}
+            currentUser={currentUser}
+            accountStatus={accountStatus}
+            onOpenAuth={() => setIsAuthModalOpen(true)}
+            onOpenGarminAuth={() => setIsGarminAuthModalOpen(true)}
+          />
         ) : currentMainTab === 'live' ? (
           <LiveTrackerTab
             routine={routine}

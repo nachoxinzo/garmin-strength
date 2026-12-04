@@ -22,7 +22,7 @@ import {
   Trophy,
   Watch,
 } from 'lucide-react';
-import { GarminWellnessCard } from '@/components/GarminWellnessCard';
+import { BevelPanelTab, BiometricSection } from '@/components/bevel/BevelPanelTab';
 import { DaySessionsPanel } from '@/components/summary/DaySessionsPanel';
 import {
   ActivityHeatmapCalendar,
@@ -48,9 +48,15 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useTrainingSummary } from '@/hooks/useTrainingSummary';
 import { MetricDelta, PersonalRecordItem, SummaryPeriod } from '@/lib/summary-types';
+import type { UserProfile } from '@/lib/social-service';
+import type { GarminAccountStatus } from '@/lib/types';
 
 interface SummaryTabProps {
   onNavigateToLive?: () => void;
+  currentUser?: UserProfile | null;
+  accountStatus?: GarminAccountStatus | null;
+  onOpenAuth?: () => void;
+  onOpenGarminAuth?: () => void;
 }
 
 function DeltaPill({
@@ -153,8 +159,15 @@ function SummarySkeletonView() {
   );
 }
 
-export function SummaryTab({ onNavigateToLive }: SummaryTabProps) {
+export function SummaryTab({
+  onNavigateToLive,
+  currentUser = null,
+  accountStatus = null,
+  onOpenAuth,
+  onOpenGarminAuth,
+}: SummaryTabProps) {
   const now = new Date();
+  const [summarySection, setSummarySection] = useState<BiometricSection>('overview');
   const [period, setPeriod] = useState<SummaryPeriod>('weekly');
   const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<number>(now.getMonth());
@@ -213,16 +226,75 @@ export function SummaryTab({ onNavigateToLive }: SummaryTabProps) {
   return (
     <TooltipProvider>
       <div className="space-y-5 animate-in fade-in duration-150">
-        {/* Estado Diario Garmin (Recuperación, Sueño, HRV y Body Battery) */}
-        <GarminWellnessCard
-          hideWeeklySportStrip
-          onSynced={() => {
+        {/* Sub-navegación unificada dentro de Resumen: Resumen | Entrenador | Fuentes y Datos */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Secciones de resumen y biometría"
+            className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-muted/80 border border-border/70 w-full sm:w-auto"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={summarySection === 'overview'}
+              onClick={() => setSummarySection('overview')}
+              className={`saas-btn min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                summarySection === 'overview'
+                  ? 'bg-card text-foreground shadow-xs border border-border/80'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>Resumen</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={summarySection === 'coach'}
+              onClick={() => setSummarySection('coach')}
+              className={`saas-btn min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                summarySection === 'coach'
+                  ? 'bg-card text-foreground shadow-xs border border-border/80'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <span>Entrenador</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={summarySection === 'sources'}
+              onClick={() => setSummarySection('sources')}
+              className={`saas-btn min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                summarySection === 'sources'
+                  ? 'bg-card text-foreground shadow-xs border border-border/80'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
+              }`}
+            >
+              <Watch className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+              <span className="truncate">Fuentes y Datos</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Panel Biométrico, Entrenador y Fuentes Unificadas */}
+        <BevelPanelTab
+          currentUser={currentUser}
+          accountStatus={accountStatus}
+          onOpenAuth={onOpenAuth ?? (() => {})}
+          onOpenGarminAuth={onOpenGarminAuth ?? (() => {})}
+          activeSection={summarySection}
+          onChangeSection={setSummarySection}
+          onWellnessUpdated={() => {
             refresh();
           }}
         />
 
-        {/* Cabecera Ejecutiva + Selector de Periodo sin saltos de layout */}
-        <Card className="saas-card">
+        {summarySection === 'overview' && (
+          <>
+            {/* Cabecera Ejecutiva + Selector de Periodo sin saltos de layout */}
+            <Card className="saas-card">
           <CardHeader className="gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -961,6 +1033,8 @@ export function SummaryTab({ onNavigateToLive }: SummaryTabProps) {
               </Card>
             </div>
           </div>
+        )}
+          </>
         )}
       </div>
     </TooltipProvider>

@@ -4,6 +4,7 @@ import { NextResponse } from 'next/server';
 
 export const GARMIN_SESSION_COOKIE = 'ironsync_garmin_session';
 export const HEVY_SESSION_COOKIE = 'ironsync_hevy_session';
+export const BEVEL_GARMIN_KEY_COOKIE = 'ironsync_bevel_garmin_key';
 
 const DEFAULT_COOKIE_MAX_AGE = 60 * 60 * 24 * 30; // 30 días
 const MAX_COOKIE_CHUNK_CHARS = 3400; // Garantiza < 4096 bytes incluyendo nombre y atributos RFC 6265
