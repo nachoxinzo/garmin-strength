@@ -1,14 +1,19 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Apple,
+  BookOpen,
+  Check,
   CheckCircle2,
   Cloud,
+  Copy,
   Database,
   Dumbbell,
   FileSpreadsheet,
+  KeyRound,
+  Link2,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -26,6 +31,7 @@ import { importAppleHealthFile } from '@/lib/bevel/apple-health-parser';
 import { importGarminExportFile } from '@/lib/bevel/garmin-parser';
 import { mergeAppleHealthIntoWellnessSnapshot } from '@/lib/bevel/unified-wellness-bridge';
 import { loadGarminWellnessSnapshot } from '@/lib/garmin-wellness-client';
+import { supabase } from '@/lib/supabase';
 import type { GarminAccountStatus } from '@/lib/types';
 import type { UserProfile } from '@/lib/social-service';
 
@@ -34,6 +40,7 @@ interface BevelSourcesPanelProps {
   accountStatus: GarminAccountStatus | null;
   onOpenAuth: () => void;
   onOpenGarminAuth: () => void;
+  onOpenAppleHealthGuide?: () => void;
   onSyncGarminUnified: () => Promise<void>;
   isSyncingGarmin: boolean;
   garminSyncNotice: { ok: boolean; text: string } | null;
@@ -58,6 +65,7 @@ export function BevelSourcesPanel({
   accountStatus,
   onOpenAuth,
   onOpenGarminAuth,
+  onOpenAppleHealthGuide,
   onSyncGarminUnified,
   isSyncingGarmin,
   garminSyncNotice,
@@ -79,6 +87,16 @@ export function BevelSourcesPanel({
   const [appleBusy, setAppleBusy] = useState(false);
   const [appleMessage, setAppleMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const [webhookStatus, setWebhookStatus] = useState<{
+    configured: boolean;
+    lastSyncAt: string | null;
+    tableMissing: boolean;
+  }>({ configured: false, lastSyncAt: null, tableMissing: false });
+  const [webhookBusy, setWebhookBusy] = useState(false);
+  const [generatedToken, setGeneratedToken] = useState<string | null>(null);
+  const [webhookNotice, setWebhookNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedField, setCopiedField] = useState<'url' | 'auth' | null>(null);
+
   const [garminFileBusy, setGarminFileBusy] = useState(false);
   const [garminFileMessage, setGarminFileMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -90,6 +108,124 @@ export function BevelSourcesPanel({
     String(Math.round((profile.sleepGoalMin / 60) * 10) / 10),
   );
   const [profileSavedToast, setProfileSavedToast] = useState(false);
+
+  const getAuthHeaders = async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (supabase) {
+      try {
+        const { data } = await supabase.auth.getSession();
+        const jwt = data.session?.access_token;
+        if (jwt) headers.Authorization = `Bearer ${jwt}`;
+      } catch {
+        // Sin sesión activa
+      }
+    }
+    return headers;
+  };
+
+  useEffect(() => {
+    let active = true;
+    if (!currentUser) {
+      setWebhookStatus({ configured: false, lastSyncAt: null, tableMissing: false });
+      setGeneratedToken(null);
+      return;
+    }
+
+    (async () => {
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch('/api/apple-health/token', { headers });
+        if (!active || !res.ok) return;
+        const json = await res.json();
+        setWebhookStatus({
+          configured: Boolean(json.configured),
+          lastSyncAt: json.lastSyncAt || null,
+          tableMissing: Boolean(json.tableMissing),
+        });
+      } catch {
+        // ignore network hiccup
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.id]);
+
+  const handleGenerateWebhook = async () => {
+    setWebhookBusy(true);
+    setWebhookNotice(null);
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/apple-health/token', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'generate' }),
+      });
+      const json = await res.json();
+      if (json.tableMissing) {
+        setWebhookStatus((prev) => ({ ...prev, tableMissing: true }));
+        setWebhookNotice({
+          ok: false,
+          text: json.error || 'Ejecuta primero supabase_bevel_schema.sql en Supabase SQL Editor.',
+        });
+        return;
+      }
+      if (!res.ok || !json.ok || !json.token) {
+        throw new Error(json.error || 'No se pudo generar el token automático.');
+      }
+      setGeneratedToken(json.token);
+      setWebhookStatus((prev) => ({ ...prev, configured: true, tableMissing: false }));
+      setWebhookNotice({
+        ok: true,
+        text: 'Enlace y token generados. Cópialos ahora en tu Atajo de iPhone o Health Auto Export.',
+      });
+    } catch (err) {
+      setWebhookNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Error generando el token automático.',
+      });
+    } finally {
+      setWebhookBusy(false);
+    }
+  };
+
+  const handleRevokeWebhook = async () => {
+    setWebhookBusy(true);
+    setWebhookNotice(null);
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/apple-health/token', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'revoke' }),
+      });
+      const json = await res.json();
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error || 'No se pudo revocar el enlace.');
+      }
+      setGeneratedToken(null);
+      setWebhookStatus({ configured: false, lastSyncAt: null, tableMissing: false });
+      setWebhookNotice({ ok: true, text: 'Enlace automático revocado.' });
+    } catch (err) {
+      setWebhookNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Error revocando token.',
+      });
+    } finally {
+      setWebhookBusy(false);
+    }
+  };
+
+  const handleCopyText = async (value: string, which: 'url' | 'auth') => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(which);
+      setTimeout(() => setCopiedField(null), 1800);
+    } catch {
+      // fallback silently
+    }
+  };
 
   const handleAppleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -375,6 +511,159 @@ export function BevelSourcesPanel({
               <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
                 Sincronizado
               </span>
+            )}
+          </div>
+
+          {/* Sincronización Automática desde iPhone (Webhook) */}
+          <div className="rounded-xl border border-border/70 bg-muted/25 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                <span className="text-xs font-semibold text-foreground">
+                  Sincronización Automática desde iPhone (Webhook)
+                </span>
+              </div>
+              <span
+                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                  webhookStatus.configured
+                    ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20'
+                    : 'bg-muted text-muted-foreground border-border'
+                }`}
+              >
+                {webhookStatus.configured ? 'Webhook activo' : 'Sin configurar'}
+              </span>
+            </div>
+
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              Conecta la app gratuita <strong>Atajos (Shortcuts)</strong> de iPhone o{' '}
+              <strong>Health Auto Export</strong> para que cada mañana suba sueño, HRV y FC reposo automáticamente sin exportar archivos.
+            </p>
+
+            {!currentUser ? (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={onOpenAuth}
+                  className="saas-btn bg-primary text-primary-foreground px-3 py-2 text-xs font-semibold min-h-[42px] inline-flex items-center gap-1.5"
+                >
+                  <UserCheck className="w-3.5 h-3.5" />
+                  Iniciar Sesión para generar enlace
+                </button>
+                {onOpenAppleHealthGuide && (
+                  <button
+                    type="button"
+                    onClick={onOpenAppleHealthGuide}
+                    className="saas-btn bg-card hover:bg-muted border border-border px-3 py-2 text-xs font-medium min-h-[42px] inline-flex items-center gap-1.5"
+                  >
+                    <BookOpen className="w-3.5 h-3.5 text-blue-600" />
+                    Cómo configurarlo en iPhone (Guía)
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={webhookBusy}
+                    onClick={handleGenerateWebhook}
+                    className="saas-btn bg-foreground text-background px-3 py-2 text-xs font-semibold min-h-[42px] inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    {webhookStatus.configured ? 'Regenerar token' : 'Generar enlace automático'}
+                  </button>
+
+                  {webhookStatus.configured && (
+                    <button
+                      type="button"
+                      disabled={webhookBusy}
+                      onClick={handleRevokeWebhook}
+                      className="saas-btn bg-muted/60 hover:bg-destructive/15 text-muted-foreground hover:text-destructive border border-border px-3 py-2 text-xs font-medium min-h-[42px]"
+                    >
+                      Revocar
+                    </button>
+                  )}
+
+                  {onOpenAppleHealthGuide && (
+                    <button
+                      type="button"
+                      onClick={onOpenAppleHealthGuide}
+                      className="saas-btn bg-card hover:bg-muted border border-border px-3 py-2 text-xs font-medium min-h-[42px] inline-flex items-center gap-1.5"
+                    >
+                      <BookOpen className="w-3.5 h-3.5 text-blue-600" />
+                      Cómo configurarlo en iPhone (Guía)
+                    </button>
+                  )}
+                </div>
+
+                {webhookStatus.lastSyncAt && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Último envío automático: {new Date(webhookStatus.lastSyncAt).toLocaleString('es-ES')}
+                  </p>
+                )}
+
+                {generatedToken && (
+                  <div className="rounded-lg border border-border bg-card p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        1. URL del Webhook (POST)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyText(
+                            `${typeof window !== 'undefined' ? window.location.origin : ''}/api/apple-health/webhook`,
+                            'url',
+                          )
+                        }
+                        className="text-[11px] font-semibold text-blue-600 inline-flex items-center gap-1"
+                      >
+                        {copiedField === 'url' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        {copiedField === 'url' ? 'Copiado' : 'Copiar URL'}
+                      </button>
+                    </div>
+                    <code className="block text-[11px] font-mono text-foreground break-all bg-muted/50 px-2 py-1.5 rounded">
+                      {`${typeof window !== 'undefined' ? window.location.origin : ''}/api/apple-health/webhook`}
+                    </code>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        2. Cabecera Authorization
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(`Bearer ${generatedToken}`, 'auth')}
+                        className="text-[11px] font-semibold text-blue-600 inline-flex items-center gap-1"
+                      >
+                        {copiedField === 'auth' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        {copiedField === 'auth' ? 'Copiado' : 'Copiar Bearer'}
+                      </button>
+                    </div>
+                    <code className="block text-[11px] font-mono text-foreground break-all bg-muted/50 px-2 py-1.5 rounded">
+                      {`Bearer ${generatedToken}`}
+                    </code>
+                  </div>
+                )}
+
+                {webhookStatus.tableMissing && !webhookNotice && (
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                    Para activar el webhook automático en producción, ejecuta{' '}
+                    <code className="font-mono font-semibold">supabase_bevel_schema.sql</code> en el SQL Editor de Supabase.
+                  </div>
+                )}
+
+                {webhookNotice && (
+                  <div
+                    className={`rounded-lg px-3 py-2 text-xs border ${
+                      webhookNotice.ok
+                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                        : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'
+                    }`}
+                  >
+                    {webhookNotice.text}
+                  </div>
+                )}
+              </div>
             )}
           </div>
 

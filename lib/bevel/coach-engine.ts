@@ -1,4 +1,5 @@
 import { evaluateHealthMonitor } from './scoring';
+import type { StrengthCoachContext } from './strength-context-builder';
 import type {
   BevelUserProfile,
   CoachMessage,
@@ -157,7 +158,8 @@ export function buildBiometricContextPrompt(
   today: DailyMetrics,
   days: DailyMetrics[],
   baseline: PersonalBaseline,
-  profile: BevelUserProfile
+  profile: BevelUserProfile,
+  strengthContext?: StrengthCoachContext | null
 ): string {
   const recent = days.slice(-5).map((d) => ({
     date: d.date,
@@ -204,6 +206,7 @@ export function buildBiometricContextPrompt(
       recoveryMedio: baseline.recoveryMean,
     },
     ultimos5Dias: recent,
+    contextoFuerza: strengthContext ?? null,
   });
 }
 
@@ -212,7 +215,8 @@ export function askLocalCoach(
   today: DailyMetrics,
   days: DailyMetrics[],
   baseline: PersonalBaseline,
-  profile: BevelUserProfile
+  profile: BevelUserProfile,
+  strengthContext?: StrengthCoachContext | null
 ): string {
   const q = sanitizeText(question, 400).toLowerCase();
   const hrvDelta = Math.round(today.vitals.hrvMs - baseline.hrvMean);
@@ -225,30 +229,137 @@ export function askLocalCoach(
     recent7.reduce((s, d) => s + d.strainScore, 0) / Math.max(1, recent7.length)
   );
 
+  // Análisis específico de volumen muscular semanal
+  if (
+    q.includes('muscul') ||
+    q.includes('múscul') ||
+    q.includes('volumen') ||
+    q.includes('series') ||
+    q.includes('pecho') ||
+    q.includes('espalda') ||
+    q.includes('piern') ||
+    q.includes('hombro') ||
+    q.includes('brazo') ||
+    q.includes('core') ||
+    q.includes('desequilib')
+  ) {
+    const vol = strengthContext?.weeklyMuscleVolume ?? [];
+    if (vol.length === 0) {
+      return [
+        `**Volumen Muscular Semanal:**`,
+        `• Todavía no hay suficientes series registradas esta semana o rutina planificada para calcular tu balance muscular.`,
+        `• Completa una sesión en **Entreno en Vivo** o configura tu **Plan Semanal** para analizar cada grupo muscular frente a su rango óptimo.`,
+      ].join('\n');
+    }
+    const deficits = vol.filter((m) => m.status === 'deficit');
+    const optimal = vol.filter((m) => m.status === 'optimal');
+    const high = vol.filter((m) => m.status === 'high');
+    const lines = [
+      `**Balance de Volumen Muscular Semanal (${strengthContext?.volumeLast7dKg?.toLocaleString('es-ES') ?? 0} kg últimos 7d):**`,
+      ...vol.map((m) => {
+        const effective = Math.max(m.recordedSets, m.plannedSets);
+        const tag = m.status === 'optimal' ? 'Óptimo' : m.status === 'deficit' ? 'Déficit' : 'Alto';
+        return `• **${m.muscle}:** ${effective} series (${m.recordedSets} hechas / ${m.plannedSets} planif.) — rango ${m.targetMin}–${m.targetMax} [${tag}]`;
+      }),
+    ];
+    if (deficits.length > 0) {
+      lines.push(
+        `• **Prioridad de ajuste:** añade 2–3 series semanales a **${deficits.map((d) => d.muscle).join(', ')}** para entrar en zona óptima de hipertrofia.`
+      );
+    } else if (high.length > 0) {
+      lines.push(
+        `• **Control de fatiga:** **${high.map((h) => h.muscle).join(', ')}** supera su techo semanal; vigila el RIR (deja 1–2 reps en recámara) con tu Recovery actual (${today.recoveryScore}%).`
+      );
+    } else if (optimal.length === vol.length) {
+      lines.push(`• Todos los grupos musculares están dentro de su rango semanal óptimo.`);
+    }
+    return lines.join('\n');
+  }
+
+  // Análisis de progresión, e1RM y mesetas
+  if (
+    q.includes('progres') ||
+    q.includes('meseta') ||
+    q.includes('estanc') ||
+    q.includes('peso') ||
+    q.includes('1rm') ||
+    q.includes('récord') ||
+    q.includes('record')
+  ) {
+    const topEx = strengthContext?.topExercises ?? [];
+    if (topEx.length === 0) {
+      return [
+        `**Progresión de Fuerza:**`,
+        `• Aún no hay registros recientes de ejercicios con historial de progresión.`,
+        `• Registra tus series en **Entreno en Vivo** o importa tu CSV de Hevy para seguir tu **e1RM** y detectar mesetas automáticamente.`,
+      ].join('\n');
+    }
+    const stalled = topEx.filter((e) => e.isStalled);
+    const lines = [
+      `**Estado de Progresión y Cargas (${strengthContext?.sessionsLast28d ?? 0} sesiones en 28d):**`,
+      ...topEx.slice(0, 5).map(
+        (e) =>
+          `• **${e.name}:** ${e.lastWeightKg} kg × ${e.lastReps} reps (e1RM **${e.estimated1RM} kg** · esfuerzo ${e.effortRating === 'easy' ? 'fácil' : e.effortRating === 'hard' ? 'duro' : 'óptimo'})`
+      ),
+    ];
+    if (stalled.length > 0) {
+      lines.push(
+        `• **Mesetas detectadas:** ${stalled.map((s) => s.name).join(', ')}. Baja un 5–10% la carga 1 semana o cambia el rango de repeticiones (+2–3 reps) para desbloquear la progresión.`
+      );
+    } else {
+      lines.push(
+        `• Sin mesetas acumuladas: con Recovery del **${today.recoveryScore}%**, intenta consolidar repeticiones antes de subir +2.5 kg en los ejercicios marcados como *fácil* u *óptimo*.`
+      );
+    }
+    return lines.join('\n');
+  }
+
   if (
     q.includes('entren') ||
     q.includes('hiit') ||
     q.includes('fuerza') ||
     q.includes('cardio') ||
+    q.includes('rutina') ||
+    q.includes('hoy') ||
+    q.includes('sesi') ||
     q.includes('train') ||
     q.includes('workout')
   ) {
     const remaining = Math.max(0, today.targetStrainMax - today.strainScore);
     const recMode =
       today.recoveryScore >= 67
-        ? 'alta intensidad o fuerza progresiva (Zonas 3–5)'
+        ? 'alta intensidad o fuerza progresiva (RIR 1–2, buscando progresión en básicos)'
         : today.recoveryScore >= 40
-          ? 'cardio aeróbico controlado en Zona 2 o fuerza técnica'
-          : 'movilidad suave, caminata o descanso completo';
+          ? 'fuerza técnica moderada (RIR 2–3) o cardio aeróbico en Zona 2'
+          : 'descarga técnica ligera, movilidad o descanso completo';
 
-    return [
-      `**Recomendación de entrenamiento para hoy (${today.date}):**`,
-      `• Tu **Recovery es del ${today.recoveryScore}%** (HRV ${today.vitals.hrvMs} ms, ${hrvDelta >= 0 ? '+' : ''}${hrvDelta} ms vs tu base).`,
-      `• Llevas **${today.strainScore}% de Strain** frente a un objetivo diario de **${today.targetStrainMin}–${today.targetStrainMax}%**.`,
+    const lines = [
+      `**Plan de entrenamiento para hoy (${today.date}):**`,
+      `• **Biometría:** Recovery del **${today.recoveryScore}%** (HRV ${today.vitals.hrvMs} ms, ${hrvDelta >= 0 ? '+' : ''}${hrvDelta} ms vs base) · Strain actual **${today.strainScore}%** (objetivo ${today.targetStrainMin}–${today.targetStrainMax}%).`,
+    ];
+
+    if (strengthContext?.todayPlannedRoutine) {
+      lines.push(
+        `• **Rutina planificada hoy (${strengthContext.todayPlannedRoutine.name}):** ${strengthContext.todayPlannedRoutine.blocksCount} ejercicios — ${strengthContext.todayPlannedRoutine.exercises.slice(0, 3).join(' · ')}.`
+      );
+    }
+    if (strengthContext?.localFatigue && strengthContext.localFatigue.lowerBody !== 'low') {
+      lines.push(
+        `• **Fatiga de piernas (${strengthContext.localFatigue.lowerBody}):** por carga reciente de carrera/bici, modera 1 serie en sentadilla/bisagra si notas pesadez.`
+      );
+    }
+    if (strengthContext && strengthContext.recentSessions.length > 0) {
+      const lastSess = strengthContext.recentSessions[0];
+      lines.push(
+        `• **Última sesión de fuerza (${lastSess.date} · ${lastSess.title}):** ${lastSess.totalSets} series, ${lastSess.totalVolumeKg.toLocaleString('es-ES')} kg${lastSess.avgRpe ? ` (RPE medio ${lastSess.avgRpe})` : ''}.`
+      );
+    }
+    lines.push(
       remaining > 10
-        ? `• Tienes margen para unos **${remaining} puntos** adicionales de carga: te encaja muy bien **${recMode}**.`
-        : `• Ya estás dentro o cerca del techo de tu rango óptimo hoy: prioriza recuperación, hidratación y enfriamiento.`,
-    ].join('\n');
+        ? `• **Recomendación:** Tienes **${remaining} puntos** de margen de carga; te encaja **${recMode}**.`
+        : `• **Recomendación:** Estás cerca del techo diario de Strain; prioriza técnica limpia y buena recuperación tras entrenar.`
+    );
+    return lines.join('\n');
   }
 
   if (

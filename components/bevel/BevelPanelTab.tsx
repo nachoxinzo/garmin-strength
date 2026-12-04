@@ -79,6 +79,7 @@ interface BevelPanelTabProps {
   accountStatus: GarminAccountStatus | null;
   onOpenAuth: () => void;
   onOpenGarminAuth: () => void;
+  onOpenAppleHealthGuide?: () => void;
   activeSection: BiometricSection;
   onChangeSection: (section: BiometricSection) => void;
   onWellnessUpdated?: () => void;
@@ -153,6 +154,7 @@ export const BevelPanelTab: React.FC<BevelPanelTabProps> = ({
   accountStatus,
   onOpenAuth,
   onOpenGarminAuth,
+  onOpenAppleHealthGuide,
   activeSection,
   onChangeSection,
   onWellnessUpdated,
@@ -605,6 +607,7 @@ export const BevelPanelTab: React.FC<BevelPanelTabProps> = ({
           accountStatus={accountStatus}
           onOpenAuth={onOpenAuth}
           onOpenGarminAuth={onOpenGarminAuth}
+          onOpenAppleHealthGuide={onOpenAppleHealthGuide}
           onSyncGarminUnified={handleSyncGarminUnified}
           isSyncingGarmin={isSyncingGarmin}
           garminSyncNotice={garminSyncNotice}

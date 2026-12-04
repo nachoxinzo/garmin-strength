@@ -57,6 +57,9 @@ interface SummaryTabProps {
   accountStatus?: GarminAccountStatus | null;
   onOpenAuth?: () => void;
   onOpenGarminAuth?: () => void;
+  onOpenAppleHealthGuide?: () => void;
+  requestedSection?: BiometricSection | null;
+  onRequestedSectionHandled?: () => void;
 }
 
 function DeltaPill({
@@ -165,9 +168,18 @@ export function SummaryTab({
   accountStatus = null,
   onOpenAuth,
   onOpenGarminAuth,
+  onOpenAppleHealthGuide,
+  requestedSection = null,
+  onRequestedSectionHandled,
 }: SummaryTabProps) {
   const now = new Date();
   const [summarySection, setSummarySection] = useState<BiometricSection>('overview');
+
+  useEffect(() => {
+    if (!requestedSection) return;
+    setSummarySection(requestedSection);
+    onRequestedSectionHandled?.();
+  }, [requestedSection, onRequestedSectionHandled]);
   const [period, setPeriod] = useState<SummaryPeriod>('weekly');
   const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<number>(now.getMonth());
@@ -284,6 +296,7 @@ export function SummaryTab({
           accountStatus={accountStatus}
           onOpenAuth={onOpenAuth ?? (() => {})}
           onOpenGarminAuth={onOpenGarminAuth ?? (() => {})}
+          onOpenAppleHealthGuide={onOpenAppleHealthGuide}
           activeSection={summarySection}
           onChangeSection={setSummarySection}
           onWellnessUpdated={() => {

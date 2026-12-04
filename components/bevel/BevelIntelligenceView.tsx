@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
-import { Bot, Send, Sparkles, TrendingUp, Watch } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Bot, Dumbbell, Send, Sparkles, TrendingUp, Watch } from 'lucide-react';
 import {
   askLocalCoach,
   askServerCoach,
@@ -9,6 +9,10 @@ import {
   generateDailyBriefing,
   generateProactiveInsights,
 } from '@/lib/bevel/coach-engine';
+import {
+  buildStrengthCoachContext,
+  StrengthCoachContext,
+} from '@/lib/bevel/strength-context-builder';
 import type {
   BevelUserProfile,
   CoachMessage,
@@ -31,8 +35,9 @@ interface BevelIntelligenceViewProps {
 
 const SUGGESTIONS = [
   '¿Cómo entrenar hoy según mi Recovery?',
+  'Analiza mi volumen muscular semanal',
+  '¿Qué ejercicios tengo estancados?',
   'Analiza mi HRV y recuperación',
-  '¿Por qué bajó mi Energy Bank?',
   'Plan de sueño para esta noche',
 ];
 
@@ -76,7 +81,25 @@ export const BevelIntelligenceView: React.FC<BevelIntelligenceViewProps> = ({
         ? 'openai'
         : 'local'
   );
+  const [strengthContext, setStrengthContext] = useState<StrengthCoachContext | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (aiCapabilities.geminiConfigured) setSelectedEngine('gemini');
+    else if (aiCapabilities.openaiConfigured) setSelectedEngine('openai');
+  }, [aiCapabilities.geminiConfigured, aiCapabilities.openaiConfigured]);
+
+  useEffect(() => {
+    let active = true;
+    buildStrengthCoachContext()
+      .then((ctx) => {
+        if (active) setStrengthContext(ctx);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [days.length]);
 
   const briefing = useMemo(
     () => (today ? generateDailyBriefing(today, yesterday, baseline, profile) : null),
@@ -139,7 +162,13 @@ export const BevelIntelligenceView: React.FC<BevelIntelligenceViewProps> = ({
 
       if (canUseExternal && (selectedEngine === 'gemini' || selectedEngine === 'openai')) {
         try {
-          const ctx = buildBiometricContextPrompt(today, days, baseline, profile);
+          const ctx = buildBiometricContextPrompt(
+            today,
+            days,
+            baseline,
+            profile,
+            strengthContext,
+          );
           const result = await askServerCoach(selectedEngine, [...messages, userMsg], ctx);
           replyText = result.reply;
           usedEngine = result.engine;
@@ -147,11 +176,11 @@ export const BevelIntelligenceView: React.FC<BevelIntelligenceViewProps> = ({
           setErrorMsg(
             `${err instanceof Error ? err.message : 'Error LLM'} — usando Motor Local Inteligente.`
           );
-          replyText = askLocalCoach(text, today, days, baseline, profile);
+          replyText = askLocalCoach(text, today, days, baseline, profile, strengthContext);
           usedEngine = 'local';
         }
       } else {
-        replyText = askLocalCoach(text, today, days, baseline, profile);
+        replyText = askLocalCoach(text, today, days, baseline, profile, strengthContext);
       }
 
       const botMsg: CoachMessage = {
@@ -181,11 +210,19 @@ export const BevelIntelligenceView: React.FC<BevelIntelligenceViewProps> = ({
               <Sparkles className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold tracking-tight text-foreground">
-                Entrenador
-              </h2>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-lg font-bold tracking-tight text-foreground">
+                  Entrenador
+                </h2>
+                {strengthContext && (
+                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 inline-flex items-center gap-1 tabular-nums">
+                    <Dumbbell className="w-3 h-3" />
+                    Fuerza conectada: {strengthContext.sessionsLast28d} sesiones (28d)
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-muted-foreground">
-                Entrenador biométrico conectado en tiempo real a tus métricas de {today.date}
+                Entrenador biométrico y de fuerza conectado en tiempo real a tus métricas de {today.date}
               </p>
             </div>
           </div>

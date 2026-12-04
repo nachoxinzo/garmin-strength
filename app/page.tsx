@@ -153,6 +153,8 @@ export default function WorkoutStudioPage() {
   const [exerciseRecordMap, setExerciseRecordMap] = useState<Record<string, ExerciseProgressRecord>>({});
   const [isWeeklyPlanOpen, setIsWeeklyPlanOpen] = useState(false);
   const [isProgressionModalOpen, setIsProgressionModalOpen] = useState(false);
+  const [guideInitialModuleId, setGuideInitialModuleId] = useState<string | null>(null);
+  const [summaryRequestedSection, setSummaryRequestedSection] = useState<'overview' | 'coach' | 'sources' | null>(null);
   const [todayPlannedRoutine, setTodayPlannedRoutine] = useState<StrengthRoutine | null>(null);
   const [exerciseNotesMap, setExerciseNotesMap] = useState<Record<string, ExerciseNoteRecord>>({});
   const [openNoteBlockId, setOpenNoteBlockId] = useState<string | null>(null);
@@ -1661,6 +1663,12 @@ export default function WorkoutStudioPage() {
             accountStatus={accountStatus}
             onOpenAuth={() => setIsAuthModalOpen(true)}
             onOpenGarminAuth={() => setIsGarminAuthModalOpen(true)}
+            onOpenAppleHealthGuide={() => {
+              setGuideInitialModuleId('apple_health_auto');
+              setIsGuideModalOpen(true);
+            }}
+            requestedSection={summaryRequestedSection}
+            onRequestedSectionHandled={() => setSummaryRequestedSection(null)}
           />
         ) : currentMainTab === 'live' ? (
           <LiveTrackerTab
@@ -3839,7 +3847,11 @@ export default function WorkoutStudioPage() {
       {/* Guía Interactiva Completa */}
       <InteractiveGuideModal
         isOpen={isGuideModalOpen}
-        onClose={() => setIsGuideModalOpen(false)}
+        initialModuleId={guideInitialModuleId}
+        onClose={() => {
+          setIsGuideModalOpen(false);
+          setGuideInitialModuleId(null);
+        }}
         onNavigate={(target: GuideTargetAction) => {
           if (target === 'builder') {
             setCurrentMainTab('studio');
@@ -3847,7 +3859,13 @@ export default function WorkoutStudioPage() {
           } else if (target === 'live') setCurrentMainTab('live');
           else if (target === 'progress') setCurrentMainTab('progress');
           else if (target === 'social') setCurrentMainTab('social');
-          else if (target === 'generator') {
+          else if (target === 'summary_sources') {
+            setSummaryRequestedSection('sources');
+            setCurrentMainTab('summary');
+          } else if (target === 'summary_coach') {
+            setSummaryRequestedSection('coach');
+            setCurrentMainTab('summary');
+          } else if (target === 'generator') {
             setCurrentMainTab('studio');
             setIsGeneratorModalOpen(true);
           } else if (target === 'weekly_plan') {

@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Apple,
   ArrowLeft,
   ArrowRight,
   BookOpen,
@@ -10,11 +11,11 @@ import {
   Calendar,
   ChevronDown,
   ChevronUp,
-  Cloud,
   Dumbbell,
   HelpCircle,
   Play,
   Search,
+  Smartphone,
   Sparkles,
   TrendingUp,
   Users,
@@ -29,12 +30,15 @@ export type GuideTargetAction =
   | 'social'
   | 'generator'
   | 'weekly_plan'
-  | 'garmin_auth';
+  | 'garmin_auth'
+  | 'summary_sources'
+  | 'summary_coach';
 
 interface InteractiveGuideModalProps {
   isOpen: boolean;
   onClose: () => void;
   onNavigate: (target: GuideTargetAction) => void;
+  initialModuleId?: string | null;
 }
 
 interface GuideModule {
@@ -56,7 +60,7 @@ const GUIDE_MODULES: GuideModule[] = [
     id: 'designer',
     title: 'Diseñador de Rutinas & Generador Científico (IA)',
     shortTitle: 'Diseñador e IA',
-    badge: 'Paso 1 de 7',
+    badge: 'Paso 1 de 8',
     icon: Sparkles,
     summary:
       'Crea tus propias rutinas bloque a bloque o deja que el Generador Científico diseñe una sesión a medida usando solo las máquinas y pesas disponibles en tu gimnasio.',
@@ -75,7 +79,7 @@ const GUIDE_MODULES: GuideModule[] = [
     id: 'weekly',
     title: 'Planificador Semanal (Mesociclo)',
     shortTitle: 'Planificador',
-    badge: 'Paso 2 de 7',
+    badge: 'Paso 2 de 8',
     icon: Calendar,
     summary:
       'Organiza toda tu semana de entrenamiento eligiendo exactamente de 2 a 6 días concretos en los que vas al gimnasio, tu división y duración.',
@@ -94,7 +98,7 @@ const GUIDE_MODULES: GuideModule[] = [
     id: 'live',
     title: 'Entreno en Vivo & Progresión Automática',
     shortTitle: 'Entreno en Vivo',
-    badge: 'Paso 3 de 7',
+    badge: 'Paso 3 de 8',
     icon: Play,
     summary:
       'Registra cada serie en tiempo real desde el móvil con temporizador de descanso sonoro, detección de récords (PR) y análisis objetivo al terminar.',
@@ -113,7 +117,7 @@ const GUIDE_MODULES: GuideModule[] = [
     id: 'viewer3d',
     title: 'Visor Biomecánico 3D Interactivo',
     shortTitle: 'Visor 3D',
-    badge: 'Paso 4 de 7',
+    badge: 'Paso 4 de 8',
     icon: Box,
     summary:
       'Consulta la técnica correcta de cualquier ejercicio en un modelo 3D interactivo que puedes girar 360° con el dedo o el ratón.',
@@ -130,39 +134,58 @@ const GUIDE_MODULES: GuideModule[] = [
   },
   {
     id: 'garmin',
-    title: 'Garmin Connect: Reloj, Multideporte, Sueño y HRV',
+    title: 'Garmin Connect, Sueño, HRV y Entrenador',
     shortTitle: 'Garmin y Salud',
-    badge: 'Paso 5 de 7',
+    badge: 'Paso 5 de 8',
     icon: Watch,
     summary:
-      'Conecta tu cuenta de Garmin (incluida verificación MFA) para enviar entrenamientos de fuerza al reloj y leer tu sueño, recuperación y resto de deportes.',
+      'Conecta tu cuenta de Garmin Connect una sola vez para enviar entrenamientos de fuerza al reloj y alimentar automáticamente Sueño, HRV, Recovery, Strain y Entrenador en Resumen.',
     steps: [
-      'Pulsa "Conectar Garmin" arriba a la derecha e inicia sesión con tu cuenta de Garmin Connect.',
+      'Pulsa "Conectar" arriba a la derecha e inicia sesión con tu cuenta de Garmin Connect (incluida verificación MFA si la tienes).',
       'Desde el Diseñador pulsa "Enviar a mi Garmin" para mandar la rutina directa al reloj.',
-      'En "Progreso & Métricas", pulsa "Sincronizar Garmin" para traer tu sueño, HRV, Body Battery y actividades (Running, Ciclismo, Natación...).',
+      'En "Resumen", pulsa "Sincronizar Garmin" para actualizar sueño, HRV, Body Battery, Recovery y todas tus actividades en la app.',
     ],
     proTip:
-      'Cuando sincronizas Garmin, el Generador IA adapta automáticamente las series y descansos si dormiste poco o acumulaste fatiga de piernas corriendo.',
-    actionLabel: 'Conectar / Ver Garmin',
-    actionTarget: 'garmin_auth',
+      'Si ya sincronizaste Garmin antes, el panel de Resumen y el Entrenador usan automáticamente esos mismos datos sin pedirte una segunda conexión.',
+    actionLabel: 'Ir a Fuentes y Datos',
+    actionTarget: 'summary_sources',
     keywords: 'garmin reloj fenix sueno hrv body battery readiness running ciclismo natacion mfa',
+  },
+  {
+    id: 'apple_health_auto',
+    title: 'Automatizar Apple Health en iPhone (Paso a Paso)',
+    shortTitle: 'Apple Health Auto',
+    badge: 'Paso 6 de 8',
+    icon: Apple,
+    summary:
+      'Apple Salud no permite leer datos desde la web directamente por privacidad de iOS, pero puedes dejarlo 100% automático en 2 minutos usando tu enlace personal desde Atajos de iPhone (gratis) o Health Auto Export.',
+    steps: [
+      'Entra en "Resumen → Fuentes y Datos", inicia sesión y pulsa "Generar enlace automático" dentro de Apple Health para copiar tu URL y tu Token personal.',
+      'Configura en tu iPhone una automatización diaria (con Apple Atajos o Health Auto Export) siguiendo una de las dos opciones sencillas de abajo.',
+      'Cada mañana tu iPhone enviará Sueño, HRV, FC en reposo, SpO2 y entrenos de Apple Watch directamente a IronSync y a tu Entrenador.',
+    ],
+    proTip:
+      'También puedes subir manualmente cualquier export.xml de Apple Salud o archivo .json en un clic desde Resumen si algún día quieres cargar historial antiguo.',
+    actionLabel: 'Ir a Fuentes y Datos',
+    actionTarget: 'summary_sources',
+    keywords: 'apple health salud iphone watch atajos shortcuts automatizacion webhook sueno hrv export.xml json',
   },
   {
     id: 'progress',
     title: 'Progreso, Métricas y Tendencias',
     shortTitle: 'Progreso',
-    badge: 'Paso 6 de 7',
+    badge: 'Paso 7 de 8',
     icon: TrendingUp,
     summary:
       'Analiza tu evolución real con gráficos de tonelaje semanal, mapa de consistencia de 84 días, balance muscular y regresión lineal por ejercicio.',
     steps: [
-      'Importa tu archivo workouts.csv de Hevy o sincroniza tu cuenta de Garmin en la pestaña "Progreso & Métricas".',
+      'Importa tu archivo workouts.csv de Hevy o sincroniza tu cuenta de Garmin en la pestaña "Ejercicios & Datos".',
       'Revisa la Tendencia de Tonelaje Semanal y el Mapa de Consistencia (Fuerza en azul, Garmin cardio en verde, doble sesión en índigo).',
       'Elige cualquier ejercicio y filtra por 1M, 3M, 6M o Todo para ver su línea de tendencia y alertas de meseta.',
     ],
     proTip:
       'La línea verde discontinua en la gráfica muestra tu tendencia matemática real; si detecta 3 sesiones sin avance, te avisará de meseta.',
-    actionLabel: 'Ir a Progreso & Métricas',
+    actionLabel: 'Ir a Ejercicios & Datos',
     actionTarget: 'progress',
     keywords: 'progreso graficas tendencias tonelaje consistencia heatmap meseta csv hevy 1rm',
   },
@@ -170,12 +193,12 @@ const GUIDE_MODULES: GuideModule[] = [
     id: 'cloud',
     title: 'Nube (Supabase), Compartir y Amigos',
     shortTitle: 'Nube y Amigos',
-    badge: 'Paso 7 de 7',
+    badge: 'Paso 8 de 8',
     icon: Users,
     summary:
       'Guarda tus rutinas en la nube, compártelas por enlace o con usuarios de Apple Watch, y compite con amigos en retos semanales.',
     steps: [
-      'Inicia sesión arriba en "Iniciar Sesión" para sincronizar tus rutinas y perfil entre móvil y ordenador.',
+      'Inicia sesión arriba en "Iniciar Sesión" para sincronizar tus rutinas, biometría e historial entre móvil y ordenador.',
       'Usa "Compartir" para copiar un enlace directo de tu rutina o exportarla en texto limpio.',
       'Entra en "Amigos & Retos" para añadir compañeros, comparar volumen y lanzar duelos.',
     ],
@@ -189,16 +212,16 @@ const GUIDE_MODULES: GuideModule[] = [
 
 const FAQS = [
   {
+    q: '¿Por qué Apple Health necesita Atajos o Health Auto Export para sincronizarse solo?',
+    a: 'Apple guarda todos los datos de Salud cifrados dentro del iPhone y no ofrece una web ni nube pública como Garmin. Al crear tu enlace automático en Resumen → Fuentes y Datos y conectarlo una sola vez a la app Atajos de iOS (gratis) o Health Auto Export, tu propio iPhone envía cada mañana tu sueño, HRV y FC en reposo sin que tengas que exportar archivos.',
+  },
+  {
     q: '¿Qué pasa si no tengo reloj Garmin o no quiero conectar mi cuenta?',
-    a: 'Puedes usar toda la aplicación sin conectar Garmin: diseñar rutinas, usar el Generador Científico, entrenar en vivo, ver el Visor 3D, descargar archivos .FIT manuales e importar tu CSV de Hevy.',
+    a: 'Puedes usar toda la aplicación sin conectar Garmin: diseñar rutinas, usar el Generador Científico, entrenar en vivo, importar Apple Health o registrar manualmente tu sueño/HRV en Resumen.',
   },
   {
-    q: '¿Mis rutinas se pierden si cierro el navegador sin iniciar sesión?',
-    a: 'No. Todo se guarda automáticamente en el almacenamiento local del navegador. Iniciar sesión en la nube solo es necesario si quieres sincronizar entre varios dispositivos o usar Amigos y Retos.',
-  },
-  {
-    q: '¿Cómo tiene en cuenta el entrenador si salí a correr o dormí mal?',
-    a: 'Al pulsar "Sincronizar Garmin" en Progreso & Métricas, la app lee tu sueño, HRV, Body Battery y actividades de los últimos 14 días. Ese contexto se pasa automáticamente al Generador IA y al feedback post-sesión.',
+    q: '¿Cómo analiza el Entrenador mis entrenamientos y biometría?',
+    a: 'El Entrenador dentro de Resumen cruza automáticamente tu sueño, HRV, Recovery, Strain y Energy Bank con tu volumen muscular semanal, progresión de cargas (e1RM), RPE y posibles ejercicios estancados.',
   },
 ];
 
@@ -206,10 +229,18 @@ export function InteractiveGuideModal({
   isOpen,
   onClose,
   onNavigate,
+  initialModuleId = null,
 }: InteractiveGuideModalProps) {
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [search, setSearch] = useState('');
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
+
+  useEffect(() => {
+    if (!isOpen || !initialModuleId) return;
+    setSearch('');
+    const idx = GUIDE_MODULES.findIndex((m) => m.id === initialModuleId);
+    if (idx >= 0) setSelectedIdx(idx);
+  }, [isOpen, initialModuleId]);
 
   const filteredModules = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -361,6 +392,78 @@ export function InteractiveGuideModal({
                     <strong>Consejo Pro:</strong> {activeModule.proTip}
                   </span>
                 </div>
+
+                {activeModule.id === 'apple_health_auto' && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                    <div className="rounded-xl border border-border/70 bg-card p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-foreground inline-flex items-center gap-1.5">
+                          <Smartphone className="w-3.5 h-3.5 text-blue-600" />
+                          Opción A: App Atajos (Gratis en iPhone)
+                        </span>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 border border-emerald-500/20">
+                          Gratis
+                        </span>
+                      </div>
+                      <ol className="space-y-1.5 text-[11px] text-muted-foreground list-decimal pl-4 leading-relaxed">
+                        <li>
+                          En <strong>Resumen → Fuentes y Datos</strong>, inicia sesión y pulsa{' '}
+                          <strong>Generar enlace automático</strong> para copiar tu URL y Token.
+                        </li>
+                        <li>
+                          En tu iPhone abre <strong>Atajos → Automatización → + → Hora del día</strong>{' '}
+                          (ej. 08:30 diario) y activa <strong>Ejecutar inmediatamente</strong>.
+                        </li>
+                        <li>
+                          Añade acciones <strong>Buscar muestras de Salud</strong> para{' '}
+                          <em>Análisis del sueño</em>, <em>HRV</em> y <em>Frecuencia en reposo</em>.
+                        </li>
+                        <li>
+                          Añade <strong>Obtener contenido de URL</strong>: método <strong>POST</strong>, cabecera{' '}
+                          <code className="font-mono text-foreground">Authorization: Bearer TU_TOKEN</code> y cuerpo{' '}
+                          <strong>JSON</strong>:
+                        </li>
+                      </ol>
+                      <pre className="rounded-lg bg-muted/60 border border-border/60 p-2.5 text-[10px] font-mono text-foreground overflow-x-auto">
+{`{
+  "sleepHours": 7.6,
+  "hrv": 64,
+  "rhr": 52,
+  "spo2": 98
+}`}
+                      </pre>
+                    </div>
+
+                    <div className="rounded-xl border border-border/70 bg-card p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-foreground inline-flex items-center gap-1.5">
+                          <Apple className="w-3.5 h-3.5 text-rose-500" />
+                          Opción B: Health Auto Export (Automático)
+                        </span>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-600 border border-sky-500/20">
+                          2º plano
+                        </span>
+                      </div>
+                      <ol className="space-y-1.5 text-[11px] text-muted-foreground list-decimal pl-4 leading-relaxed">
+                        <li>
+                          Instala <strong>Health Auto Export</strong> en iPhone y entra en{' '}
+                          <strong>Automations → + → REST API</strong>.
+                        </li>
+                        <li>
+                          Pega tu URL de IronSync (<code className="font-mono text-foreground">/api/apple-health/webhook</code>) y añade la cabecera{' '}
+                          <code className="font-mono text-foreground">Authorization: Bearer TU_TOKEN</code>.
+                        </li>
+                        <li>
+                          Elige formato <strong>JSON</strong> y activa{' '}
+                          <em>Sleep Analysis, HRV, Resting Heart Rate, SpO2, Respiratory Rate y Workouts</em> con frecuencia diaria o cada hora.
+                        </li>
+                      </ol>
+                      <div className="rounded-lg bg-muted/40 border border-border/60 p-2.5 text-[11px] text-muted-foreground leading-relaxed">
+                        IronSync detecta ambos formatos automáticamente (Atajos simples y Health Auto Export) sin duplicar sesiones ni borrar datos previos.
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Navegación del tour */}
                 <div className="flex items-center justify-between pt-2 border-t border-border/60">
