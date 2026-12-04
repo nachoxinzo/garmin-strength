@@ -19,6 +19,14 @@ import {
   SportCategory,
 } from './types';
 import { EXERCISE_CATALOG, isTimedExercise } from './exercise-catalog';
+import type { DailyMetrics, SleepStages, WorkoutCategory, WorkoutLog } from './bevel/types';
+import {
+  buildDefaultSleep,
+  buildIntradayCurve,
+  buildSleepSegments,
+  DEFAULT_BEVEL_PROFILE,
+} from './bevel/helpers';
+import { estimateWorkoutStrain, recomputeAllDays } from './bevel/scoring';
 
 export interface GarminTokensPayload {
   oauth1: any;
@@ -405,11 +413,25 @@ function classifySportCategory(typeKeyRaw: string): SportCategory {
  * Descarga actividades multideporte (últimos 14 días), sueño de anoche y métricas de recuperación
  * (Training Readiness, HRV, Body Battery, FC reposo y estrés) desde Garmin Connect.
  */
+function mapGarminSportToCategory(sport: SportCategory, typeKey?: string): WorkoutCategory {
+  const k = (typeKey || '').toLowerCase();
+  if (sport === 'Fuerza' || k.includes('strength')) return 'strength';
+  if (sport === 'Ciclismo' || k.includes('cycl')) return 'cycling';
+  if (sport === 'Running' || sport === 'Natación' || k.includes('run') || k.includes('swim')) {
+    return 'cardio';
+  }
+  if (k.includes('walk') || k.includes('hik')) return 'walk';
+  if (k.includes('hiit')) return 'hiit';
+  if (k.includes('yoga') || k.includes('pilates')) return 'yoga';
+  return 'other';
+}
+
 export async function fetchGarminWellnessSnapshot(
   clientTokens?: GarminTokensPayload | null
 ): Promise<{
   success: boolean;
   snapshot: GarminWellnessSnapshot;
+  biometricDays: DailyMetrics[];
   tokens?: GarminTokensPayload | null;
 }> {
   const session = await getGarminClient(clientTokens);
@@ -418,7 +440,10 @@ export async function fetchGarminWellnessSnapshot(
   }
   const { garmin, client } = session;
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  const startDateObj = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+  const startStr = startDateObj.toISOString().slice(0, 10);
 
   const [
     activitiesRes,
@@ -428,14 +453,24 @@ export async function fetchGarminWellnessSnapshot(
     batteryRes,
     rhrRes,
     stressRes,
+    sleepDailyRes,
+    hrvRangeRes,
+    stepsRangeRes,
+    respRes,
+    spo2Res,
   ] = await Promise.allSettled([
     garmin.getActivities(0, 100),
     garmin.getSleepData(todayStr),
     garmin.getMorningTrainingReadiness(todayStr),
     garmin.getHrvData(todayStr),
-    garmin.getBodyBattery(todayStr, todayStr),
-    garmin.getRhrDaily(todayStr, todayStr),
+    garmin.getBodyBattery(startStr, todayStr),
+    garmin.getRhrDaily(startStr, todayStr),
     garmin.getStressData(todayStr),
+    garmin.getSleepDaily(startStr, todayStr),
+    garmin.getHrvDataRange(startStr, todayStr),
+    garmin.getDailySteps(startStr, todayStr),
+    garmin.getRespirationData(todayStr),
+    garmin.getSpo2Data(todayStr),
   ]);
 
   // 1. Actividades recientes (últimos 84 días para alimentar el mapa de consistencia de 12 semanas)
@@ -547,14 +582,35 @@ export async function fetchGarminWellnessSnapshot(
   }
 
   if (rhrRes.status === 'fulfilled' && Array.isArray(rhrRes.value) && rhrRes.value.length > 0) {
-    const rhrEntry = rhrRes.value[0] as any;
-    const val = rhrEntry?.value ?? rhrEntry?.restingHeartRate;
+    const rhrList = rhrRes.value as any[];
+    const todayEntry =
+      rhrList.find((e) => String(e?.calendarDate || '').slice(0, 10) === todayStr) ??
+      rhrList[rhrList.length - 1];
+    const val = todayEntry?.value ?? todayEntry?.restingHeartRate;
     if (typeof val === 'number') recovery.restingHr = Math.round(val);
   }
 
   if (stressRes.status === 'fulfilled' && stressRes.value) {
     const avgS = (stressRes.value as any).avgStressLevel;
     if (typeof avgS === 'number' && avgS > 0) recovery.avgStress = Math.round(avgS);
+  }
+
+  let todayRespRate = 14.5;
+  if (respRes.status === 'fulfilled' && respRes.value) {
+    const rObj = respRes.value as any;
+    const avgResp = Number(rObj?.avgWakingRespirationValue ?? rObj?.avgSleepRespirationValue ?? 0);
+    if (Number.isFinite(avgResp) && avgResp >= 8 && avgResp <= 35) {
+      todayRespRate = Math.round(avgResp * 10) / 10;
+    }
+  }
+
+  let todaySpo2 = 98;
+  if (spo2Res.status === 'fulfilled' && spo2Res.value) {
+    const sObj = spo2Res.value as any;
+    const avgSpo2 = Number(sObj?.averageSpO2 ?? sObj?.lastSevenDaysAvgSpO2 ?? 0);
+    if (Number.isFinite(avgSpo2) && avgSpo2 >= 80 && avgSpo2 <= 100) {
+      todaySpo2 = Math.round(avgSpo2);
+    }
   }
 
   // 4. Índice unificado de Readiness (0-100) + Fatiga por zona + Insights
@@ -605,6 +661,203 @@ export async function fetchGarminWellnessSnapshot(
     coachInsights.push('Recuperación equilibrada según tus métricas de Garmin Connect.');
   }
 
+  const bioMap = new Map<
+    string,
+    {
+      hrv?: number;
+      rhr?: number;
+      sleep?: SleepStages;
+      steps: number;
+      stressAvg: number;
+      workouts: WorkoutLog[];
+      activeKcal: number;
+      respRate?: number;
+      spo2Pct?: number;
+    }
+  >();
+
+  const ensureBio = (date: string) => {
+    let entry = bioMap.get(date);
+    if (!entry) {
+      entry = { steps: 0, stressAvg: 24, workouts: [], activeKcal: 0 };
+      bioMap.set(date, entry);
+    }
+    return entry;
+  };
+
+  // Sueño diario (14 días)
+  if (sleepDailyRes.status === 'fulfilled' && Array.isArray(sleepDailyRes.value)) {
+    for (const row of sleepDailyRes.value as any[]) {
+      const dto = row?.dailySleepDTO || row;
+      const date = String(dto?.calendarDate || row?.calendarDate || '').slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const totalSec = Number(dto?.sleepTimeSeconds || 0);
+      if (totalSec <= 0) continue;
+      const totalMin = Math.round(totalSec / 60);
+      const deepMin = Math.round(Number(dto?.deepSleepSeconds || totalSec * 0.2) / 60);
+      const remMin = Math.round(Number(dto?.remSleepSeconds || totalSec * 0.22) / 60);
+      const awakeMin = Math.max(6, Math.round(Number(dto?.awakeSleepSeconds || totalSec * 0.06) / 60));
+      const coreMin = Math.max(20, totalMin - deepMin - remMin);
+      const timeInBedMin = totalMin + awakeMin;
+      const entry = ensureBio(date);
+      entry.sleep = {
+        bedTime: '23:15',
+        wakeTime: '07:00',
+        timeInBedMin,
+        totalSleepMin: totalMin,
+        awakeMin,
+        remMin,
+        coreMin,
+        deepMin,
+        efficiencyPct: Math.round((totalMin / Math.max(1, timeInBedMin)) * 100),
+        disturbances: totalMin < 360 ? 3 : 1,
+        segments: buildSleepSegments(totalMin, awakeMin, remMin, coreMin, deepMin, date.length + 7),
+      };
+    }
+  }
+
+  if (sleep && /^\d{4}-\d{2}-\d{2}$/.test(sleep.date)) {
+    const entry = ensureBio(sleep.date);
+    if (!entry.sleep) {
+      const totalMin = Math.round(sleep.durationHours * 60);
+      const deepMin = Math.round(sleep.deepHours * 60);
+      const remMin = Math.round(sleep.remHours * 60);
+      const coreMin = Math.max(20, totalMin - deepMin - remMin);
+      const awakeMin = Math.max(6, Math.round(totalMin * 0.06));
+      const timeInBedMin = totalMin + awakeMin;
+      entry.sleep = {
+        bedTime: '23:15',
+        wakeTime: '07:00',
+        timeInBedMin,
+        totalSleepMin: totalMin,
+        awakeMin,
+        remMin,
+        coreMin,
+        deepMin,
+        efficiencyPct: Math.round((totalMin / Math.max(1, timeInBedMin)) * 100),
+        disturbances: totalMin < 360 ? 3 : 1,
+        segments: buildSleepSegments(totalMin, awakeMin, remMin, coreMin, deepMin, 42),
+      };
+    }
+  }
+
+  // HRV rango (14 días)
+  if (hrvRangeRes.status === 'fulfilled' && hrvRangeRes.value) {
+    const rawHrv = hrvRangeRes.value as any;
+    const hrvList = Array.isArray(rawHrv?.hrvSummaries)
+      ? rawHrv.hrvSummaries
+      : Array.isArray(rawHrv)
+        ? rawHrv
+        : [];
+    for (const h of hrvList) {
+      const date = String(h?.calendarDate || '').slice(0, 10);
+      const val = Number(h?.lastNightAvg ?? h?.weeklyAvg ?? 0);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(val) && val > 5) {
+        ensureBio(date).hrv = Math.round(val);
+      }
+    }
+  }
+
+  // FC Reposo diaria (14 días)
+  if (rhrRes.status === 'fulfilled' && Array.isArray(rhrRes.value)) {
+    for (const r of rhrRes.value as any[]) {
+      const date = String(r?.calendarDate || '').slice(0, 10);
+      const val = Number(r?.value ?? r?.restingHeartRate ?? 0);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(val) && val >= 30) {
+        ensureBio(date).rhr = Math.round(val);
+      }
+    }
+  }
+
+  // Pasos diarios (14 días)
+  if (stepsRangeRes.status === 'fulfilled' && Array.isArray(stepsRangeRes.value)) {
+    for (const s of stepsRangeRes.value as any[]) {
+      const date = String(s?.calendarDate || '').slice(0, 10);
+      const steps = Number(s?.totalSteps ?? 0);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(steps) && steps >= 0) {
+        ensureBio(date).steps = Math.round(steps);
+      }
+    }
+  }
+
+  // Hoy en bioMap
+  const todayBio = ensureBio(todayStr);
+  if (recovery.hrvLastNight && !todayBio.hrv) todayBio.hrv = recovery.hrvLastNight;
+  if (recovery.restingHr && !todayBio.rhr) todayBio.rhr = recovery.restingHr;
+  if (recovery.avgStress) todayBio.stressAvg = recovery.avgStress;
+  todayBio.respRate = todayRespRate;
+  todayBio.spo2Pct = todaySpo2;
+
+  // Actividades recientes dentro de la ventana de 14 días
+  for (const act of recentActivities) {
+    const isoMatch = String(act.startTimeLocal || '').match(/(\d{4}-\d{2}-\d{2})/);
+    if (!isoMatch) continue;
+    const date = isoMatch[1];
+    if (date < startStr) continue;
+    const timeMatch = String(act.startTimeLocal || '').match(/\d{4}-\d{2}-\d{2}[T\s](\d{2}:\d{2})/);
+    const startTime = timeMatch ? timeMatch[1] : '18:00';
+    const entry = ensureBio(date);
+    const cat = mapGarminSportToCategory(act.sportCategory, act.typeKey);
+    const avgHr = act.avgHr || (cat === 'strength' ? 124 : 144);
+    const rhr = entry.rhr || recovery.restingHr || 54;
+    entry.workouts.push({
+      id: `garmin-act-${act.activityId}`,
+      title: act.name,
+      type: cat,
+      startTime,
+      durationMin: Math.max(5, Math.round(act.durationMinutes || 30)),
+      avgHr,
+      maxHr: Math.min(DEFAULT_BEVEL_PROFILE.maxHr, avgHr + 24),
+      calories: Math.max(10, act.calories),
+      strainContribution: estimateWorkoutStrain(
+        Math.max(5, Math.round(act.durationMinutes || 30)),
+        avgHr,
+        DEFAULT_BEVEL_PROFILE.maxHr,
+        rhr,
+      ),
+      source: 'garmin',
+      externalId: `garmin-act-${act.activityId}`,
+    });
+    entry.activeKcal += act.calories;
+  }
+
+  const rawBiometricDays: DailyMetrics[] = Array.from(bioMap.entries()).map(([date, info]) => {
+    const rhrBpm = info.rhr ?? recovery.restingHr ?? 54;
+    const hrvMs = info.hrv ?? recovery.hrvLastNight ?? 58;
+    const daySleep = info.sleep ?? buildDefaultSleep(DEFAULT_BEVEL_PROFILE.sleepGoalMin, 89, date.length + 5);
+    const intraday = buildIntradayCurve(rhrBpm, info.workouts, info.stressAvg, date.length + 13);
+    return {
+      date,
+      vitals: {
+        hrvMs,
+        rhrBpm,
+        respRate: info.respRate ?? todayRespRate,
+        spo2Pct: info.spo2Pct ?? todaySpo2,
+        skinTempDeltaC: 0,
+      },
+      sleep: daySleep,
+      workouts: info.workouts,
+      naps: [],
+      activeKcal: info.activeKcal,
+      steps: info.steps,
+      intraday,
+      recoveryScore: 70,
+      sleepScore: 78,
+      strainScore: 0,
+      targetStrainMin: 40,
+      targetStrainMax: 68,
+      stressAvg: info.stressAvg,
+      stressCurrent: info.stressAvg,
+      energyCurrent: 72,
+      energyPeak: 82,
+      energyRecharged: 42,
+      energyDrained: 20,
+      sources: ['garmin'],
+    };
+  });
+
+  const biometricDays = recomputeAllDays(rawBiometricDays, DEFAULT_BEVEL_PROFILE);
+
   const updatedTokens = client.getTokens() as GarminTokensPayload | undefined;
 
   return {
@@ -620,6 +873,7 @@ export async function fetchGarminWellnessSnapshot(
       upperBodyFatigue,
       coachInsights,
     },
+    biometricDays,
     tokens: updatedTokens || null,
   };
 }
