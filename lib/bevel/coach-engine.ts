@@ -1,3 +1,4 @@
+import { supabase } from '@/lib/supabase';
 import { evaluateHealthMonitor } from './scoring';
 import type { StrengthCoachContext } from './strength-context-builder';
 import type {
@@ -441,11 +442,22 @@ export async function askServerCoach(
     role: m.role,
     content: sanitizeText(m.content, 600, true),
   }));
-  const cleanContext = biometricContext.slice(0, 8000);
+  const cleanContext = biometricContext.slice(0, 14000);
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (supabase) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const jwt = data.session?.access_token;
+      if (jwt) headers.Authorization = `Bearer ${jwt}`;
+    } catch {
+      // Sin sesión activa
+    }
+  }
 
   const res = await fetch('/api/bevel/coach', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       provider,
       history: recentMsgs,

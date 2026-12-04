@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { sanitizeText } from '@/lib/bevel/validation';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 
 export const dynamic = 'force-dynamic';
 
@@ -35,6 +36,28 @@ export async function POST(req: Request) {
 
     if (recentMsgs.length === 0) {
       return NextResponse.json({ error: 'Mensaje vacío.' }, { status: 400 });
+    }
+
+    // Proteger la cuota de GEMINI_API_KEY / OPENAI_API_KEY exigiendo sesión autenticada en producción
+    if (isSupabaseConfigured() && supabase) {
+      const authHeader = req.headers.get('authorization') || '';
+      const jwt = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      let authenticated = false;
+      if (jwt) {
+        const { data: authData } = await supabase.auth.getUser(jwt).catch(() => ({ data: { user: null } }));
+        authenticated = Boolean(authData?.user?.id);
+      }
+      if (!authenticated) {
+        return NextResponse.json(
+          { error: 'Inicia sesión para usar el Entrenador con IA en la nube (o usa el Motor Local).' },
+          { status: 401 },
+        );
+      }
+    } else if (process.env.NODE_ENV === 'production') {
+      return NextResponse.json(
+        { error: 'Autenticación requerida para usar el Entrenador con IA en producción.' },
+        { status: 401 },
+      );
     }
 
     const systemPrompt = `Eres el Entrenador personal y fisiólogo deportivo de IronSync, especializado en entrenamiento de fuerza, hipertrofia y rendimiento basado en biometría real.

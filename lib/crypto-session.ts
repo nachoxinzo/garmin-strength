@@ -4,12 +4,10 @@ import { NextResponse } from 'next/server';
 
 export const GARMIN_SESSION_COOKIE = 'ironsync_garmin_session';
 export const HEVY_SESSION_COOKIE = 'ironsync_hevy_session';
-export const BEVEL_GARMIN_KEY_COOKIE = 'ironsync_bevel_garmin_key';
 
 const DEFAULT_COOKIE_MAX_AGE = 60 * 60 * 24 * 30; // 30 días
 const MAX_COOKIE_CHUNK_CHARS = 3400; // Garantiza < 4096 bytes incluyendo nombre y atributos RFC 6265
 const MAX_CHUNKS = 4;
-let warnedMissingSecret = false;
 
 function getEncryptionKey(): Buffer {
   const configuredSecret =
@@ -19,10 +17,9 @@ function getEncryptionKey(): Buffer {
     process.env.GARMIN_PASSWORD;
 
   if (!configuredSecret) {
-    if (process.env.NODE_ENV === 'production' && !warnedMissingSecret) {
-      warnedMissingSecret = true;
-      console.warn(
-        '[SECURITY] SESSION_ENCRYPTION_SECRET no está configurado en producción. Configúralo en Vercel.'
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        '[SECURITY] SESSION_ENCRYPTION_SECRET no está configurado en producción.',
       );
     }
   }
