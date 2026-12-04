@@ -1,7 +1,27 @@
 import { CatalogExercise, EquipmentType, EXERCISE_CATALOG, MuscleGroup } from './exercise-catalog';
 import { getExpertGymExercises } from './expert-gym-guide';
 import { getDiscomfortExerciseIds } from './exercise-notes';
+import type { RecentExerciseEntry } from './recent-training-context';
 import { GarminWellnessSnapshot, StrengthRoutine, WorkoutExerciseBlock } from './types';
+
+function normText(raw: string): string {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+const WEEKLY_MIN_SETS: Record<MuscleGroup, number> = {
+  Pecho: 10,
+  Espalda: 12,
+  Piernas: 12,
+  Hombros: 10,
+  Brazos: 8,
+  Core: 6,
+};
+
+const ALL_MUSCLES: MuscleGroup[] = ['Pecho', 'Espalda', 'Piernas', 'Hombros', 'Brazos', 'Core'];
 
 export type TrainingEnvironment = 'gym' | 'home_minimal' | 'home_no_equipment';
 
@@ -229,6 +249,12 @@ export interface SmartGenerateInput {
   wellness?: GarminWellnessSnapshot | null;
   weeklyMuscleDeficits?: MuscleGroup[];
   deloadMode?: boolean;
+  recentExercises?: RecentExerciseEntry[];
+  recentExerciseIds?: string[];
+  last48hExerciseIds?: string[];
+  weeklySetsByMuscle?: Partial<Record<MuscleGroup, number>>;
+  avoidRecentRepeats?: boolean;
+  excludeExerciseIds?: string[];
 }
 
 export interface SmartGenerateResult {
@@ -278,8 +304,19 @@ export function generateSmartLocalRoutine(input: SmartGenerateInput): SmartGener
     wellness = null,
     weeklyMuscleDeficits = [],
     deloadMode = false,
+    recentExercises = [],
+    recentExerciseIds = [],
+    last48hExerciseIds = [],
+    weeklySetsByMuscle = {},
+    avoidRecentRepeats = true,
+    excludeExerciseIds = [],
   } = input;
   const text = prompt.toLowerCase();
+
+  const wantsRepeat = /repetir|mismos ejercicios|igual que/.test(text);
+  const explicitVarietyHint =
+    /variar|diferent|distint|cambiar|esta semana|sin repetir|teniendo en cuenta/.test(text);
+  const wantsVariety = avoidRecentRepeats !== false && !wantsRepeat;
 
   const lowReadiness = Boolean(wellness && wellness.readinessIndex < 45);
   const isDeload = deloadMode || lowReadiness || text.includes('descarga') || text.includes('deload');
@@ -334,9 +371,49 @@ export function generateSmartLocalRoutine(input: SmartGenerateInput): SmartGener
     requestedMuscles.push('Core');
   }
 
+  const explicitMuscles = new Set<MuscleGroup>(requestedMuscles);
+
+  const recentIdSet = new Set<string>(recentExerciseIds);
+  const last48hSet = new Set<string>(last48hExerciseIds);
+  const excludeSet = new Set<string>(excludeExerciseIds);
+  const recentNameNormSet = new Set<string>();
+  const recentPatternsCount = new Map<string, number>();
+  const last48hMuscles = new Set<MuscleGroup>();
+
+  for (const r of recentExercises) {
+    if (r.id) recentIdSet.add(r.id);
+    if (r.name) recentNameNormSet.add(normText(r.name));
+    if (r.pattern) {
+      recentPatternsCount.set(r.pattern, (recentPatternsCount.get(r.pattern) || 0) + 1);
+    }
+    if (r.muscleGroup && r.id && last48hSet.has(r.id)) {
+      last48hMuscles.add(r.muscleGroup);
+    }
+  }
+
   if (requestedMuscles.length === 0) {
-    // Full Body inteligente por defecto
-    requestedMuscles.push('Pecho', 'Espalda', 'Piernas', 'Hombros', 'Core');
+    const loggedSum = ALL_MUSCLES.reduce(
+      (s, m) => s + (Number(weeklySetsByMuscle[m]) || 0),
+      0,
+    );
+
+    if (loggedSum > 0 || weeklyMuscleDeficits.length > 0) {
+      const prioritized = [...ALL_MUSCLES].sort((a, b) => {
+        const ratioA =
+          (Number(weeklySetsByMuscle[a]) || 0) / WEEKLY_MIN_SETS[a] +
+          (last48hMuscles.has(a) ? 0.5 : 0) -
+          (weeklyMuscleDeficits.includes(a) ? 0.25 : 0);
+        const ratioB =
+          (Number(weeklySetsByMuscle[b]) || 0) / WEEKLY_MIN_SETS[b] +
+          (last48hMuscles.has(b) ? 0.5 : 0) -
+          (weeklyMuscleDeficits.includes(b) ? 0.25 : 0);
+        return ratioA - ratioB;
+      });
+      requestedMuscles.push(...prioritized.slice(0, 4));
+    } else {
+      // Full Body inteligente por defecto
+      requestedMuscles.push('Pecho', 'Espalda', 'Piernas', 'Hombros', 'Core');
+    }
   }
 
   const discomfortSet = new Set(getDiscomfortExerciseIds());
@@ -356,7 +433,7 @@ export function generateSmartLocalRoutine(input: SmartGenerateInput): SmartGener
     candidates = EXERCISE_CATALOG.filter((ex) => isExerciseAllowedForProfile(ex, effectiveProfile));
   }
 
-  // Puntuar candidatos: S-Tier experto > A-Tier > Tier 1 > Tier 2 > Tier 3 + coincidencia específica (ej. "superior", "lateral")
+  // Puntuar candidatos: S-Tier experto > A-Tier > Tier 1-3 + variedad frente a ejercicios recientes (7 días)
   const scored = candidates.map((ex) => {
     let score = 0;
     const expert = expertMap.get(ex.id);
@@ -372,6 +449,35 @@ export function generateSmartLocalRoutine(input: SmartGenerateInput): SmartGener
 
     // Bonus si el grupo muscular tiene déficit de volumen semanal (10-20 series)
     if (weeklyMuscleDeficits.includes(ex.muscleGroup)) score += 28;
+
+    const weeklySets = Number(weeklySetsByMuscle[ex.muscleGroup]);
+    if (Number.isFinite(weeklySets)) {
+      if (weeklySets === 0) score += 18;
+      else if (weeklySets >= 16 && !explicitMuscles.has(ex.muscleGroup)) score -= 22;
+    }
+
+    // Penalización por variante recién mostrada ("Otra variante")
+    if (excludeSet.has(ex.id)) {
+      score -= 120;
+    }
+
+    // Rotación inteligente respecto a ejercicios hechos en los últimos 7 días
+    const isIn48h = last48hSet.has(ex.id);
+    const isIn7d = recentIdSet.has(ex.id) || recentNameNormSet.has(normText(ex.name));
+    if (wantsVariety) {
+      if (isIn48h) {
+        score -= 95;
+      } else if (isIn7d) {
+        score -= explicitVarietyHint ? 90 : 75;
+      } else if (recentIdSet.size > 0 || recentNameNormSet.size > 0) {
+        // Bonus de estímulo fresco para variantes aún no trabajadas esta semana
+        score += 15;
+      }
+
+      if ((recentPatternsCount.get(ex.pattern) || 0) > 0) {
+        score -= 14;
+      }
+    }
 
     // Penalización ligera si hay fatiga de piernas en Garmin (48h)
     if (wellness?.lowerBodyFatigue === 'high' && ex.muscleGroup === 'Piernas') score -= 20;
@@ -509,6 +615,19 @@ export function generateSmartLocalRoutine(input: SmartGenerateInput): SmartGener
       ? 'Cargas ajustadas automáticamente (+2.5% sobrecarga progresiva) con descansos científicos (>=150s en compuestos, RIR 0-2).'
       : 'Cargas base orientativas listas para calibrar en tu primera serie.',
   ];
+
+  if (wantsVariety && (recentIdSet.size > 0 || recentNameNormSet.size > 0)) {
+    const avoidedExamples = candidates
+      .filter((c) => recentIdSet.has(c.id) && !selected.some((s) => s.ex.id === c.id))
+      .slice(0, 3)
+      .map((c) => c.name);
+    const recentCount = recentExercises.length || recentIdSet.size;
+    rationaleParts.push(
+      avoidedExamples.length > 0
+        ? `Variedad semanal aplicada: priorizadas variantes distintas a tus ${recentCount} ejercicios recientes (rotando respecto a ${avoidedExamples.join(', ')}).`
+        : `Variedad semanal aplicada teniendo en cuenta tus ${recentCount} ejercicios de los últimos 7 días.`,
+    );
+  }
 
   if (wellness) {
     const sleepTxt = wellness.sleep ? `Sueño ${wellness.sleep.durationHours}h` : 'Sin dato de sueño';

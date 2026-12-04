@@ -16,6 +16,7 @@ import {
   Home,
   Building2,
   UserCheck,
+  RefreshCw,
   X
 } from 'lucide-react';
 import {
@@ -25,6 +26,10 @@ import {
   ExperienceLevel
 } from '@/lib/scientific-workout-generator';
 import { EquipmentType } from '@/lib/exercise-catalog';
+import {
+  collectRecentTrainingContext,
+  RecentTrainingContext,
+} from '@/lib/recent-training-context';
 import {
   DEFAULT_GYM_PROFILE,
   getKnownExerciseWeights,
@@ -47,6 +52,7 @@ interface WorkoutGeneratorModalProps {
 }
 
 const GYM_QUICK_PROMPTS = [
+  'Complétame la semana variando ejercicios según lo que ya entrené',
   'Tengo 45 min, quiero enfocar pecho superior y hombro lateral en máquinas/poleas',
   'Sesión de piernas sin fatigar zona lumbar (Hack Squat, Prensa y Curl Sentado)',
   'Espalda en amplitud y bíceps con poleas y mancuernas en 60 min',
@@ -54,6 +60,7 @@ const GYM_QUICK_PROMPTS = [
 ];
 
 const HOME_QUICK_PROMPTS = [
+  'Full Body variando ejercicios respecto a esta semana en casa',
   'Full Body en casa sin material (45 min)',
   'Empuje en casa: pecho, hombros en pica y tríceps sin material',
   'Pierna y glúteos en casa sin equipamiento en 45 min',
@@ -74,6 +81,8 @@ export default function WorkoutGeneratorModal({
   // Estado Asistente Inteligente
   const [smartPrompt, setSmartPrompt] = useState('');
   const [deloadMode, setDeloadMode] = useState(false);
+  const [avoidRecentRepeats, setAvoidRecentRepeats] = useState(true);
+  const [recentContext, setRecentContext] = useState<RecentTrainingContext | null>(null);
   const [isGeneratingSmart, setIsGeneratingSmart] = useState(false);
   const [smartError, setSmartError] = useState<string | null>(null);
   const [smartPreview, setSmartPreview] = useState<SmartGenerateResult | null>(null);
@@ -89,6 +98,9 @@ export default function WorkoutGeneratorModal({
     if (isOpen) {
       setGymProfile(loadMyGymProfile());
       setSmartError(null);
+      collectRecentTrainingContext(7)
+        .then((ctx) => setRecentContext(ctx))
+        .catch(() => {});
     }
   }, [isOpen]);
 
@@ -140,7 +152,7 @@ export default function WorkoutGeneratorModal({
     });
   };
 
-  const handleGenerateSmart = async () => {
+  const handleGenerateSmart = async (forceVariant = false) => {
     if (!smartPrompt.trim()) {
       setSmartError('Describe qué músculos quieres entrenar, cuánto tiempo tienes o cómo te encuentras hoy.');
       return;
@@ -148,14 +160,27 @@ export default function WorkoutGeneratorModal({
 
     setIsGeneratingSmart(true);
     setSmartError(null);
-    setSmartPreview(null);
+    const excludeExerciseIds =
+      forceVariant && smartPreview
+        ? smartPreview.routine.blocks.map((b) => b.exercise.id)
+        : [];
+    if (!forceVariant) {
+      setSmartPreview(null);
+    }
 
     try {
       const knownWeights = getKnownExerciseWeights();
       const wellness = loadGarminWellnessSnapshot();
-      const weeklyMuscleDeficits = analyzeWeeklyMuscleBalance()
+      const ctx = recentContext ?? (await collectRecentTrainingContext(7).catch(() => null));
+      if (ctx && !recentContext) setRecentContext(ctx);
+
+      const planDeficits = analyzeWeeklyMuscleBalance()
         .filter((m) => m.status === 'deficit')
         .map((m) => m.muscle);
+      const weeklyMuscleDeficits = Array.from(
+        new Set([...(ctx?.realWeeklyDeficits ?? []), ...planDeficits]),
+      );
+
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (supabase) {
         const { data: sessionData } = await supabase.auth.getSession();
@@ -175,7 +200,13 @@ export default function WorkoutGeneratorModal({
           knownWeights,
           wellness,
           weeklyMuscleDeficits,
-          deloadMode
+          deloadMode,
+          recentExercises: ctx?.recentExercises ?? [],
+          recentExerciseIds: ctx?.recentExerciseIds ?? [],
+          last48hExerciseIds: ctx?.last48hExerciseIds ?? [],
+          weeklySetsByMuscle: ctx?.weeklySetsByMuscle ?? {},
+          avoidRecentRepeats,
+          excludeExerciseIds,
         })
       });
 
@@ -476,17 +507,36 @@ export default function WorkoutGeneratorModal({
                     </button>
                   ))}
                 </div>
-                <label className="inline-flex items-center gap-2 pt-2 text-xs text-foreground cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={deloadMode}
-                    onChange={(e) => setDeloadMode(e.target.checked)}
-                    className="rounded border-border text-indigo-600"
-                  />
-                  <span>
-                    <strong>Modo Descarga (Deload):</strong> -40% series, RIR 3 para disipar fatiga
-                  </span>
-                </label>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={avoidRecentRepeats}
+                      onChange={(e) => setAvoidRecentRepeats(e.target.checked)}
+                      className="rounded border-border text-indigo-600"
+                    />
+                    <span>
+                      <strong>Variar ejercicios respecto a los últimos 7 días</strong>
+                    </span>
+                    {recentContext && recentContext.recentExercises.length > 0 && (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 tabular-nums">
+                        {recentContext.recentExercises.length} recientes
+                      </span>
+                    )}
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={deloadMode}
+                      onChange={(e) => setDeloadMode(e.target.checked)}
+                      className="rounded border-border text-indigo-600"
+                    />
+                    <span>
+                      <strong>Modo Descarga:</strong> -40% series, RIR 3
+                    </span>
+                  </label>
+                </div>
               </div>
 
               {smartError && (
@@ -499,13 +549,24 @@ export default function WorkoutGeneratorModal({
               {/* Vista previa de la rutina generada */}
               {smartPreview && (
                 <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/30 space-y-3 animate-in fade-in duration-200">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="text-xs font-bold text-indigo-900 dark:text-indigo-200">
                       Rutina Propuesta: {smartPreview.routine.name}
                     </div>
-                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-card text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
-                      {smartPreview.source === 'gemini' ? 'Gemini AI' : 'Motor Adaptativo'}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isGeneratingSmart}
+                        onClick={() => handleGenerateSmart(true)}
+                        className="min-h-[32px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-card hover:bg-muted border border-border/80 text-[11px] font-semibold text-foreground transition-all active:scale-[0.98] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isGeneratingSmart ? 'animate-spin' : ''}`} />
+                        <span>Otra variante</span>
+                      </button>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-card text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
+                        {smartPreview.source === 'gemini' ? 'Gemini AI' : 'Motor Adaptativo'}
+                      </span>
+                    </div>
                   </div>
                   <p className="text-xs text-indigo-950/85 dark:text-indigo-200/85 leading-relaxed">
                     {smartPreview.coachRationale}
@@ -674,7 +735,7 @@ export default function WorkoutGeneratorModal({
             <>
               <button
                 type="button"
-                onClick={handleGenerateSmart}
+                onClick={() => handleGenerateSmart(Boolean(smartPreview))}
                 disabled={isGeneratingSmart}
                 className="min-h-[42px] px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-all active:scale-[0.98]"
               >
