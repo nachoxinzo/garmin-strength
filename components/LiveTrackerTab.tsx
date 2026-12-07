@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   Award,
   Bell,
   BellOff,
@@ -19,6 +20,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Shuffle,
   SkipForward,
@@ -70,6 +72,11 @@ import ExerciseSwapModal from './ExerciseSwapModal';
 import LiveAddExerciseModal from './LiveAddExerciseModal';
 import { NumericInput } from './NumericInput';
 import { useWakeLock } from '@/lib/use-wake-lock';
+import type { GoogleHealthWorkoutInput } from '@/lib/google-health-client';
+import {
+  buildGoogleHealthFingerprint,
+  syncWorkoutsToGoogleHealthClient,
+} from '@/lib/google-health-sync';
 import {
   clearRestNotifications,
   getNotificationPermissionState,
@@ -222,6 +229,11 @@ export function LiveTrackerTab({
   const [active3DExercise, setActive3DExercise] = useState<StrengthRoutine['blocks'][number]['exercise'] | null>(null);
   const [prToast, setPrToast] = useState<{ title: string; subtitle: string } | null>(null);
   const [objectiveReport, setObjectiveReport] = useState<WorkoutObjectiveReport | null>(null);
+  const [googleHealthSync, setGoogleHealthSync] = useState<{
+    status: 'idle' | 'syncing' | 'synced' | 'error';
+    message?: string;
+    payload?: GoogleHealthWorkoutInput & { fingerprint?: string };
+  }>({ status: 'idle' });
 
   // Cronómetro global de la sesión (basado en reloj de pared para sobrevivir a cambios de pestaña)
   const [isSessionActive, setIsSessionActive] = useState(false);
@@ -790,6 +802,7 @@ export function LiveTrackerTab({
     setElapsedSeconds(0);
     setIsFinished(false);
     setObjectiveReport(null);
+    setGoogleHealthSync({ status: 'idle' });
     setPrToast(null);
     setActiveRoutineMeta({ id: routine.id, name: routine.name });
     setLiveExercises(
@@ -1323,6 +1336,67 @@ export function LiveTrackerTab({
       latestHistory,
       `Entreno en vivo finalizado (${formatDuration(finalElapsedSeconds)} · ${stats.completedSets} series · ${stats.volumeKg} kg). Progreso guardado en ${loggedCount} ejercicios.`
     );
+
+    if (completedLogsToPersist.length > 0) {
+      const durationSec = Math.max(60, finalElapsedSeconds);
+      const endDate = new Date(nowIso);
+      const startDate = new Date(endDate.getTime() - durationSec * 1000);
+      const utcOffsetSeconds = -endDate.getTimezoneOffset() * 60;
+      const workoutTitle = routine.name || 'Entreno en Vivo';
+      const workoutPayload: GoogleHealthWorkoutInput & { fingerprint?: string } = {
+        title: workoutTitle,
+        startTimeIso: startDate.toISOString(),
+        endTimeIso: endDate.toISOString(),
+        utcOffsetSeconds,
+        durationSeconds: durationSec,
+        volumeKg: stats.volumeKg,
+        workoutType: 'strength',
+        fingerprint: buildGoogleHealthFingerprint(
+          nowIso.slice(0, 10),
+          workoutTitle,
+          Math.max(1, Math.round(durationSec / 60)),
+        ),
+      };
+
+      setGoogleHealthSync({ status: 'syncing', payload: workoutPayload });
+      void syncWorkoutsToGoogleHealthClient([workoutPayload], { auto: true }).then((res) => {
+        if (res.skipped) {
+          setGoogleHealthSync({ status: 'idle' });
+        } else if (res.ok && res.syncedCount > 0) {
+          setGoogleHealthSync({
+            status: 'synced',
+            message: 'Sesión enviada automáticamente a Google Health',
+            payload: workoutPayload,
+          });
+        } else {
+          setGoogleHealthSync({
+            status: 'error',
+            message: res.error || 'No se pudo enviar a Google Health',
+            payload: workoutPayload,
+          });
+        }
+      });
+    }
+  };
+
+  const handleRetryGoogleHealthSync = async () => {
+    const payload = googleHealthSync.payload;
+    if (!payload) return;
+    setGoogleHealthSync({ status: 'syncing', payload });
+    const res = await syncWorkoutsToGoogleHealthClient([payload], { auto: false });
+    if (res.ok && res.syncedCount > 0) {
+      setGoogleHealthSync({
+        status: 'synced',
+        message: 'Sesión enviada a Google Health',
+        payload,
+      });
+    } else {
+      setGoogleHealthSync({
+        status: 'error',
+        message: res.error || 'No se pudo enviar a Google Health',
+        payload,
+      });
+    }
   };
 
   if (routine.blocks.length === 0) {
@@ -1758,6 +1832,42 @@ export function LiveTrackerTab({
               )}
             </div>
           </div>
+
+          {googleHealthSync.status !== 'idle' && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                googleHealthSync.status === 'synced'
+                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                  : googleHealthSync.status === 'syncing'
+                    ? 'bg-muted/40 border-border text-muted-foreground'
+                    : 'bg-destructive/10 border-destructive/25 text-destructive'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {googleHealthSync.status === 'synced' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : googleHealthSync.status === 'syncing' ? (
+                  <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span className="font-medium">
+                  {googleHealthSync.status === 'syncing'
+                    ? 'Enviando sesión a Google Health...'
+                    : googleHealthSync.message}
+                </span>
+              </div>
+              {googleHealthSync.status === 'error' && googleHealthSync.payload && (
+                <button
+                  type="button"
+                  onClick={handleRetryGoogleHealthSync}
+                  className="saas-btn min-h-[42px] px-3 py-1.5 rounded-lg bg-destructive text-destructive-foreground text-xs font-semibold"
+                >
+                  Reintentar
+                </button>
+              )}
+            </div>
+          )}
 
           {onApplyNextProgression && (
             <div className="pt-3 border-t border-border/60 flex justify-end">

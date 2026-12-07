@@ -320,6 +320,8 @@ export default function WorkoutStudioPage() {
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
         const tabParam = params.get('tab');
+        const sectionParam = params.get('section');
+        const googleHealthStatus = params.get('google_health');
         const importedFlag = params.get('imported');
         const compactImport = params.get('import');
 
@@ -328,6 +330,33 @@ export default function WorkoutStudioPage() {
           if (decoded) {
             setIncomingWeightMode('keep');
             setIncomingSharedRoutine(decoded);
+          }
+          window.history.replaceState(null, '', window.location.pathname);
+        } else if (googleHealthStatus || tabParam === 'summary') {
+          setCurrentMainTab('summary');
+          if (sectionParam === 'sources') {
+            setSummaryRequestedSection('sources');
+          }
+          if (googleHealthStatus === 'connected') {
+            setStatusMessage({
+              type: 'success',
+              text: 'Google Health conectado. Tus entrenos finalizados se enviarán automáticamente.',
+            });
+          } else if (googleHealthStatus === 'denied') {
+            setStatusMessage({
+              type: 'error',
+              text: 'Conexión con Google Health cancelada.',
+            });
+          } else if (googleHealthStatus === 'not_configured') {
+            setStatusMessage({
+              type: 'error',
+              text: 'Faltan GOOGLE_HEALTH_CLIENT_ID o GOOGLE_HEALTH_CLIENT_SECRET en Vercel.',
+            });
+          } else if (googleHealthStatus) {
+            setStatusMessage({
+              type: 'error',
+              text: 'No se pudo completar la conexión con Google Health. Inténtalo de nuevo.',
+            });
           }
           window.history.replaceState(null, '', window.location.pathname);
         } else if (tabParam === 'live') {

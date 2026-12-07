@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   Apple,
   BookOpen,
   Check,
@@ -12,13 +13,16 @@ import {
   Database,
   Dumbbell,
   FileSpreadsheet,
+  HeartPulse,
   KeyRound,
   Link2,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Unlink,
   Upload,
+  UploadCloud,
   UserCheck,
   Watch,
 } from 'lucide-react';
@@ -31,7 +35,13 @@ import { importAppleHealthFile } from '@/lib/bevel/apple-health-parser';
 import { importGarminExportFile } from '@/lib/bevel/garmin-parser';
 import { mergeAppleHealthIntoWellnessSnapshot } from '@/lib/bevel/unified-wellness-bridge';
 import { loadGarminWellnessSnapshot } from '@/lib/garmin-wellness-client';
-import { supabase } from '@/lib/supabase';
+import { parseCsvToDbLogs, supabase } from '@/lib/supabase';
+import type { GoogleHealthWorkoutInput } from '@/lib/google-health-client';
+import {
+  buildGoogleHealthFingerprint,
+  getSyncedGoogleHealthMap,
+  syncWorkoutsToGoogleHealthClient,
+} from '@/lib/google-health-sync';
 import type { GarminAccountStatus } from '@/lib/types';
 import type { UserProfile } from '@/lib/social-service';
 
@@ -103,6 +113,26 @@ export function BevelSourcesPanel({
   const [bridgeBusy, setBridgeBusy] = useState(false);
   const [bridgeMessage, setBridgeMessage] = useState<string | null>(null);
 
+  const [ghStatus, setGhStatus] = useState<{
+    loading: boolean;
+    configured: boolean;
+    connected: boolean;
+    autoSync: boolean;
+    connectedAt: string | null;
+    lastSyncAt: string | null;
+    syncedCount: number;
+  }>({
+    loading: true,
+    configured: true,
+    connected: false,
+    autoSync: true,
+    connectedAt: null,
+    lastSyncAt: null,
+    syncedCount: 0,
+  });
+  const [ghBusy, setGhBusy] = useState(false);
+  const [ghNotice, setGhNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
   const [maxHrDraft, setMaxHrDraft] = useState(String(profile.maxHr));
   const [sleepGoalDraft, setSleepGoalDraft] = useState(
     String(Math.round((profile.sleepGoalMin / 60) * 10) / 10),
@@ -151,6 +181,224 @@ export function BevelSourcesPanel({
       active = false;
     };
   }, [currentUser?.id]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/google-health/status');
+        if (!active || !res.ok) {
+          if (active) setGhStatus((prev) => ({ ...prev, loading: false }));
+          return;
+        }
+        const json = await res.json();
+        if (!active) return;
+        setGhStatus({
+          loading: false,
+          configured: Boolean(json.configured),
+          connected: Boolean(json.connected),
+          autoSync: json.autoSync !== false,
+          connectedAt: json.connectedAt || null,
+          lastSyncAt: json.lastSyncAt || null,
+          syncedCount: Number(json.syncedCount || 0),
+        });
+      } catch {
+        if (active) setGhStatus((prev) => ({ ...prev, loading: false }));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleToggleGoogleHealthAutoSync = async (nextAutoSync: boolean) => {
+    setGhBusy(true);
+    setGhNotice(null);
+    try {
+      const res = await fetch('/api/google-health/status', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoSync: nextAutoSync }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'No se pudo actualizar la configuración de envío automático.');
+      }
+      setGhStatus((prev) => ({ ...prev, autoSync: nextAutoSync }));
+      setGhNotice({
+        ok: true,
+        text: nextAutoSync
+          ? 'Envío automático activado al finalizar cada entreno en vivo.'
+          : 'Envío automático pausado. Podrás enviar sesiones manualmente.',
+      });
+    } catch (err) {
+      setGhNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Error guardando preferencia de Google Health.',
+      });
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  const handleDisconnectGoogleHealth = async () => {
+    setGhBusy(true);
+    setGhNotice(null);
+    try {
+      const res = await fetch('/api/google-health/status', { method: 'DELETE' });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'No se pudo desconectar Google Health.');
+      }
+      setGhStatus((prev) => ({
+        ...prev,
+        connected: false,
+        connectedAt: null,
+        lastSyncAt: null,
+        syncedCount: 0,
+      }));
+      setGhNotice({ ok: true, text: 'Cuenta de Google Health desconectada.' });
+    } catch (err) {
+      setGhNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Error desconectando Google Health.',
+      });
+    } finally {
+      setGhBusy(false);
+    }
+  };
+
+  const handlePushRecentToGoogleHealth = async () => {
+    setGhBusy(true);
+    setGhNotice(null);
+    try {
+      const cutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+      const cutoffIso = new Date(cutoffMs).toISOString().slice(0, 10);
+      const syncedMap = getSyncedGoogleHealthMap();
+      const candidates: Array<GoogleHealthWorkoutInput & { fingerprint?: string }> = [];
+      const seenFp = new Set<string>();
+
+      for (const day of days) {
+        if (day.date < cutoffIso) continue;
+        for (const w of day.workouts) {
+          if (w.source !== 'ironsync' && w.source !== 'manual') continue;
+          const durationMin = Math.max(10, Math.round(w.durationMin || 45));
+          const fp = buildGoogleHealthFingerprint(day.date, w.title, durationMin);
+          if (syncedMap[fp] || seenFp.has(fp)) continue;
+          seenFp.add(fp);
+
+          const startTimeStr = /^\d{2}:\d{2}$/.test(w.startTime || '') ? w.startTime : '18:00';
+          const parsedStart = new Date(`${day.date}T${startTimeStr}:00`);
+          const startDate = Number.isFinite(parsedStart.getTime())
+            ? parsedStart
+            : new Date(`${day.date}T18:00:00Z`);
+          const endDate = new Date(startDate.getTime() + durationMin * 60_000);
+
+          candidates.push({
+            title: w.title || 'Entrenamiento de fuerza',
+            startTimeIso: startDate.toISOString(),
+            endTimeIso: endDate.toISOString(),
+            utcOffsetSeconds: -startDate.getTimezoneOffset() * 60,
+            durationSeconds: durationMin * 60,
+            caloriesKcal: w.calories > 0 ? Math.round(w.calories) : undefined,
+            avgHr: w.avgHr >= 40 && w.avgHr <= 220 ? Math.round(w.avgHr) : undefined,
+            workoutType: w.type || 'strength',
+            fingerprint: fp,
+          });
+        }
+      }
+
+      if (candidates.length === 0 && typeof window !== 'undefined') {
+        const rawCsv = localStorage.getItem('hevy_raw_csv_cache') || '';
+        const csvLogs = rawCsv ? parseCsvToDbLogs(rawCsv) : [];
+        const grouped = new Map<
+          string,
+          { date: string; title: string; performedAt: string; sets: number; volumeKg: number }
+        >();
+
+        for (const row of csvLogs) {
+          const date = String(row.performed_at || '').slice(0, 10);
+          if (!date || date < cutoffIso) continue;
+          const title = (row.workout_title || 'Entrenamiento de fuerza').trim();
+          const key = `${date}|${title.toLowerCase()}`;
+          const prev = grouped.get(key) || {
+            date,
+            title,
+            performedAt: String(row.performed_at),
+            sets: 0,
+            volumeKg: 0,
+          };
+          prev.sets += 1;
+          prev.volumeKg += (Number(row.weight_kg) || 0) * (Number(row.reps) || 0);
+          grouped.set(key, prev);
+        }
+
+        for (const item of grouped.values()) {
+          const durationMin = Math.max(20, Math.min(90, item.sets * 3));
+          const fp = buildGoogleHealthFingerprint(item.date, item.title, durationMin);
+          if (syncedMap[fp] || seenFp.has(fp)) continue;
+          seenFp.add(fp);
+
+          const parsedEnd = new Date(item.performedAt);
+          const endDate = Number.isFinite(parsedEnd.getTime())
+            ? parsedEnd
+            : new Date(`${item.date}T19:00:00Z`);
+          const startDate = new Date(endDate.getTime() - durationMin * 60_000);
+
+          candidates.push({
+            title: item.title,
+            startTimeIso: startDate.toISOString(),
+            endTimeIso: endDate.toISOString(),
+            utcOffsetSeconds: -endDate.getTimezoneOffset() * 60,
+            durationSeconds: durationMin * 60,
+            volumeKg: Math.round(item.volumeKg),
+            workoutType: 'strength',
+            fingerprint: fp,
+          });
+        }
+      }
+
+      const batch = candidates.slice(0, 15);
+      if (batch.length === 0) {
+        setGhNotice({
+          ok: true,
+          text: 'No hay sesiones recientes pendientes de enviar en los últimos 14 días.',
+        });
+        return;
+      }
+
+      const result = await syncWorkoutsToGoogleHealthClient(batch, { auto: false });
+      if (result.reconnectRequired) {
+        setGhStatus((prev) => ({ ...prev, connected: false }));
+      }
+      if (result.syncedCount > 0) {
+        setGhStatus((prev) => ({
+          ...prev,
+          lastSyncAt: new Date().toISOString(),
+          syncedCount: prev.syncedCount + result.syncedCount,
+        }));
+      }
+
+      if (result.syncedCount > 0 && result.failedCount === 0) {
+        setGhNotice({
+          ok: true,
+          text: `${result.syncedCount} ${result.syncedCount === 1 ? 'sesión enviada' : 'sesiones enviadas'} correctamente a Google Health.`,
+        });
+      } else if (result.syncedCount > 0) {
+        setGhNotice({
+          ok: true,
+          text: `${result.syncedCount} enviadas y ${result.failedCount} con error (${result.error || 'revisa tu conexión'}).`,
+        });
+      } else {
+        setGhNotice({
+          ok: false,
+          text: result.error || 'No se pudieron enviar las sesiones a Google Health.',
+        });
+      }
+    } finally {
+      setGhBusy(false);
+    }
+  };
 
   const handleGenerateWebhook = async () => {
     setWebhookBusy(true);
@@ -716,6 +964,147 @@ export function BevelSourcesPanel({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Google Health: envío automático de entrenos desde IronSync */}
+      <div className="saas-card p-4 sm:p-5 space-y-4">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center shrink-0">
+              <HeartPulse className="w-4.5 h-4.5 text-emerald-500" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-foreground">
+                Google Health (Envío Automático)
+              </h3>
+              <p className="text-[11px] text-muted-foreground">
+                Envía tus entrenamientos de fuerza automáticamente a Google Health / Health Connect
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
+              ghStatus.connected
+                ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20'
+                : ghStatus.configured
+                  ? 'bg-muted text-muted-foreground border-border'
+                  : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25'
+            }`}
+          >
+            {ghStatus.loading
+              ? 'Comprobando...'
+              : ghStatus.connected
+                ? 'Conectado'
+                : ghStatus.configured
+                  ? 'Sin vincular'
+                  : 'Pendiente de claves'}
+          </span>
+        </div>
+
+        <div className="rounded-xl border border-border/70 bg-muted/25 p-3.5 space-y-3">
+          {!ghStatus.connected ? (
+            <>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                Conecta tu cuenta de Google para que, cada vez que termines un entreno en vivo en IronSync, la sesión (duración, tipo <code className="font-mono">WEIGHTLIFTING</code> y gasto calórico estimado) se registre automáticamente en Google Health.
+              </p>
+
+              {!ghStatus.configured && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300 flex items-start gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    Faltan <code className="font-mono font-semibold">GOOGLE_HEALTH_CLIENT_ID</code> y{' '}
+                    <code className="font-mono font-semibold">GOOGLE_HEALTH_CLIENT_SECRET</code> en el entorno de Vercel.
+                  </span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!ghStatus.configured || ghStatus.loading}
+                  onClick={() => {
+                    window.location.href = '/api/google-health/auth';
+                  }}
+                  className="saas-btn bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-semibold min-h-[42px] inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <HeartPulse className="w-3.5 h-3.5" />
+                  Conectar Google Health
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-3">
+              <label className="min-h-[42px] flex items-center gap-2.5 cursor-pointer select-none rounded-lg border border-border/70 bg-card px-3 py-2">
+                <input
+                  type="checkbox"
+                  checked={ghStatus.autoSync}
+                  disabled={ghBusy}
+                  onChange={(e) => handleToggleGoogleHealthAutoSync(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-600 rounded shrink-0"
+                />
+                <span className="text-xs font-medium text-foreground">
+                  Enviar automáticamente al finalizar cada entreno en vivo
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={ghBusy}
+                    onClick={handlePushRecentToGoogleHealth}
+                    className="saas-btn bg-primary text-primary-foreground px-3.5 py-2 text-xs font-semibold min-h-[42px] inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {ghBusy ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <UploadCloud className="w-3.5 h-3.5" />
+                    )}
+                    Enviar sesiones recientes
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={ghBusy}
+                    onClick={handleDisconnectGoogleHealth}
+                    className="saas-btn bg-muted/60 hover:bg-destructive/15 text-muted-foreground hover:text-destructive border border-border px-3 py-2 text-xs font-medium min-h-[42px] inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    Desconectar
+                  </button>
+                </div>
+
+                <div className="text-[11px] text-muted-foreground tabular-nums">
+                  <span>{ghStatus.syncedCount} sesiones enviadas</span>
+                  {ghStatus.lastSyncAt && (
+                    <span>
+                      {' '}
+                      · Último envío: {new Date(ghStatus.lastSyncAt).toLocaleString('es-ES')}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {ghNotice && (
+          <div
+            className={`rounded-lg px-3 py-2 text-xs border flex items-center gap-2 ${
+              ghNotice.ok
+                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                : 'bg-destructive/10 text-destructive border-destructive/20'
+            }`}
+          >
+            {ghNotice.ok ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{ghNotice.text}</span>
+          </div>
+        )}
       </div>
 
       {/* Puente IronSync workout_logs -> Strain + Calibración */}
