@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Award,
@@ -24,6 +24,8 @@ import {
 } from 'lucide-react';
 import { BevelPanelTab, BiometricSection } from '@/components/bevel/BevelPanelTab';
 import { DaySessionsPanel } from '@/components/summary/DaySessionsPanel';
+import { MonthlyComparisonSection } from '@/components/summary/MonthlyComparisonSection';
+import { WrappedModal } from '@/components/summary/WrappedModal';
 import {
   ActivityHeatmapCalendar,
   AnnualBodyWeightChart,
@@ -48,6 +50,10 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useTrainingSummary } from '@/hooks/useTrainingSummary';
 import { MetricDelta, PersonalRecordItem, SummaryPeriod } from '@/lib/summary-types';
+import {
+  buildMonthlyComparison,
+  buildWrappedData,
+} from '@/lib/wrapped-and-monthly-engine';
 import type { UserProfile } from '@/lib/social-service';
 import type { GarminAccountStatus } from '@/lib/types';
 
@@ -187,11 +193,43 @@ export function SummaryTab({
   const [monthlyBreakdownMode, setMonthlyBreakdownMode] = useState<'disciplines' | 'muscles'>(
     'disciplines'
   );
+  const [wrappedOpen, setWrappedOpen] = useState(false);
+  const [wrappedMode, setWrappedMode] = useState<'annual' | 'monthly'>('annual');
+  const [monthlyCompareMode, setMonthlyCompareMode] = useState<'same_pace' | 'full'>('same_pace');
 
   const { stats, isLoading, isEmpty, sourceLabel, refresh } = useTrainingSummary(period, {
     year: selectedYear,
     monthIndex: selectedMonth,
   });
+
+  const monthlyComparison = useMemo(
+    () =>
+      buildMonthlyComparison(
+        stats.daySessionsMap,
+        selectedYear,
+        selectedMonth,
+        monthlyCompareMode,
+      ),
+    [stats.daySessionsMap, selectedYear, selectedMonth, monthlyCompareMode],
+  );
+
+  const wrappedData = useMemo(
+    () =>
+      buildWrappedData(stats.daySessionsMap, {
+        mode: wrappedMode,
+        year: selectedYear,
+        monthIndex: selectedMonth,
+      }),
+    [stats.daySessionsMap, wrappedMode, selectedYear, selectedMonth],
+  );
+
+  const handleOpenWrapped = (preferredMode?: 'annual' | 'monthly') => {
+    const targetMode =
+      preferredMode ||
+      (period === 'monthly' && stats.monthly.totalSessions > 0 ? 'monthly' : 'annual');
+    setWrappedMode(targetMode);
+    setWrappedOpen(true);
+  };
 
   // Seleccionar automáticamente el último día activo de la semana en curso al cargar datos reales
   useEffect(() => {
@@ -358,11 +396,21 @@ export function SummaryTab({
 
               <Button
                 type="button"
+                onClick={() => handleOpenWrapped()}
+                disabled={isLoading}
+                className="min-h-[42px] text-xs font-semibold gap-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Wrapped</span>
+              </Button>
+
+              <Button
+                type="button"
                 variant="outline"
                 size="sm"
                 onClick={() => refresh()}
                 disabled={isLoading}
-                className="min-h-[40px] text-xs gap-1.5"
+                className="min-h-[42px] text-xs gap-1.5"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
                 <span>Actualizar</span>
@@ -698,6 +746,14 @@ export function SummaryTab({
               </Button>
             </div>
 
+            {/* Comparativa Real vs Mes Anterior */}
+            <MonthlyComparisonSection
+              report={monthlyComparison}
+              comparisonMode={monthlyCompareMode}
+              onChangeComparisonMode={setMonthlyCompareMode}
+              onOpenMonthlyWrapped={() => handleOpenWrapped('monthly')}
+            />
+
             {/* KPIs Mensuales */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
               <Card className="saas-card">
@@ -938,15 +994,25 @@ export function SummaryTab({
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>Resumen Ejecutivo Anual {stats.annual.year}</span>
                 </div>
-                <div className="inline-flex items-center gap-1.5 text-xs text-slate-300 tabular-nums">
-                  <Flame className="w-3.5 h-3.5 text-amber-400" />
-                  <span>
-                    Racha máx:{' '}
-                    <strong className="text-white">
-                      {stats.annual.longestStreakDays} días
-                    </strong>{' '}
-                    ({stats.annual.longestStreakWeeks} sems)
-                  </span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="inline-flex items-center gap-1.5 text-xs text-slate-300 tabular-nums">
+                    <Flame className="w-3.5 h-3.5 text-amber-400" />
+                    <span>
+                      Racha máx:{' '}
+                      <strong className="text-white">
+                        {stats.annual.longestStreakDays} días
+                      </strong>{' '}
+                      ({stats.annual.longestStreakWeeks} sems)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenWrapped('annual')}
+                    className="saas-btn min-h-[42px] px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Abrir Wrapped {stats.annual.year}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1049,6 +1115,13 @@ export function SummaryTab({
         )}
           </>
         )}
+
+        <WrappedModal
+          open={wrappedOpen}
+          data={wrappedData}
+          onClose={() => setWrappedOpen(false)}
+          onSwitchMode={(m) => setWrappedMode(m)}
+        />
       </div>
     </TooltipProvider>
   );
