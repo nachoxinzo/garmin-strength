@@ -7,7 +7,6 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Loader2, X } from 'lucide-react';
 import { CatalogExercise } from '@/lib/exercise-catalog';
 import {
-  AnatomicalMuscleId,
   MUSCLE_LABELS,
   resolveExerciseMuscles,
 } from '@/lib/exercise-muscle-map';
@@ -32,82 +31,15 @@ interface Exercise3DGlbViewerProps {
 const LIGHT_BG = new THREE.Color('#f8fafc');
 const DARK_BG = new THREE.Color('#0c1322');
 
-const BASE_VERTEX_COLOR = new THREE.Color('#c8d0dc');
-const PRIMARY_VERTEX_COLOR = new THREE.Color('#ef4444');
-const SECONDARY_VERTEX_COLOR = new THREE.Color('#f59e0b');
-
-function classifyVertexMuscle(x: number, y: number, z: number): AnatomicalMuscleId | null {
-  const absX = Math.abs(x);
-
-  // Cabeza y cuello
-  if (y >= 1.52) return null;
-
-  // Parte superior de hombros y trapecios (brazos en pose neutra cuelgan a |x| > 0.21)
-  if (y >= 1.36) {
-    if (absX > 0.27) return z > 0.01 ? 'biceps' : 'triceps';
-    if (absX > 0.16) return 'shoulders';
-    if (z > 0.02) return 'chest';
-    return y >= 1.43 ? 'traps' : 'upper_back';
-  }
-
-  // Torso medio-alto y parte superior del brazo
-  if (y >= 1.2) {
-    if (absX > 0.21) return z > 0.01 ? 'biceps' : 'triceps';
-    if (z > 0.02) return y >= 1.26 ? 'chest' : 'abs';
-    return 'upper_back';
-  }
-
-  // Cintura, abdomen, lumbares y antebrazos
-  if (y >= 1.0) {
-    if (absX > 0.21) return y >= 1.14 ? (z > 0.01 ? 'biceps' : 'triceps') : 'forearms';
-    return z > 0.01 ? 'abs' : 'lower_back';
-  }
-
-  // Pelvis, glúteo y parte alta del cuádriceps
-  if (y >= 0.78) {
-    if (absX > 0.24) return 'forearms';
-    if (z < -0.01 && y <= 0.96) return 'glutes';
-    if (y < 0.88) return z >= -0.01 ? 'quads' : 'glutes';
-    return z >= 0.01 ? 'abs' : 'glutes';
-  }
-
-  // Muslo: cuádriceps, isquiotibiales y aductores
-  if (y >= 0.48) {
-    if (absX < 0.075 && y >= 0.62) return 'adductors';
-    return z >= 0.0 ? 'quads' : 'hamstrings';
-  }
-
-  // Pantorrilla: gemelos posteriores
-  if (y >= 0.14) {
-    return z < 0.01 ? 'calves' : null;
-  }
-
-  return null;
-}
-
-function applyRegionVertexColors(
-  geometries: Array<{ geo: THREE.BufferGeometry; regions: (AnatomicalMuscleId | null)[] }>,
-  primarySet: Set<AnatomicalMuscleId>,
-  secondarySet: Set<AnatomicalMuscleId>,
-  highlight: boolean,
-) {
-  for (const { geo, regions } of geometries) {
-    const colorAttr = geo.getAttribute('color') as THREE.BufferAttribute | undefined;
-    if (!colorAttr) continue;
-    const arr = colorAttr.array as Float32Array;
-    for (let i = 0; i < regions.length; i++) {
-      const m = regions[i];
-      let c = BASE_VERTEX_COLOR;
-      if (highlight && m) {
-        if (primarySet.has(m)) c = PRIMARY_VERTEX_COLOR;
-        else if (secondarySet.has(m)) c = SECONDARY_VERTEX_COLOR;
-      }
-      arr[i * 3] = c.r;
-      arr[i * 3 + 1] = c.g;
-      arr[i * 3 + 2] = c.b;
+function disposeMaterialAndTextures(mat: THREE.Material) {
+  const rec = mat as unknown as Record<string, unknown>;
+  for (const key of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap']) {
+    const tex = rec[key];
+    if (tex && typeof (tex as THREE.Texture).dispose === 'function') {
+      (tex as THREE.Texture).dispose();
     }
-    colorAttr.needsUpdate = true;
   }
+  mat.dispose();
 }
 
 function buildOlympicBarbellGroup(): {
@@ -146,45 +78,45 @@ function buildOlympicBarbellGroup(): {
   shaft.castShadow = true;
   group.add(shaft);
 
-  // Zonas moleteadas de agarre
-  const knurlGeo = new THREE.CylinderGeometry(0.0146, 0.0146, 0.24, 16);
+  // Zonas moleteadas alineadas con las manos a ±0,42 m
+  const knurlGeo = new THREE.CylinderGeometry(0.0146, 0.0146, 0.22, 16);
   knurlGeo.rotateZ(Math.PI / 2);
   geometries.push(knurlGeo);
-  [-0.29, 0.29].forEach((x) => {
+  [-0.42, 0.42].forEach((x) => {
     const knurl = new THREE.Mesh(knurlGeo, gripMat);
     knurl.position.x = x;
     group.add(knurl);
   });
 
-  // Mangas olímpicas + topes + discos 20 kg a ambos lados
+  // Mangas olímpicas + topes + discos olímpicos 0,175 m a ambos lados
   const sleeveGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.26, 20);
   sleeveGeo.rotateZ(Math.PI / 2);
   const collarGeo = new THREE.CylinderGeometry(0.036, 0.036, 0.032, 20);
   collarGeo.rotateZ(Math.PI / 2);
-  const plateGeo = new THREE.CylinderGeometry(0.21, 0.21, 0.044, 32);
+  const plateGeo = new THREE.CylinderGeometry(0.175, 0.175, 0.042, 32);
   plateGeo.rotateZ(Math.PI / 2);
-  const hubGeo = new THREE.CylinderGeometry(0.058, 0.058, 0.048, 20);
+  const hubGeo = new THREE.CylinderGeometry(0.052, 0.052, 0.046, 20);
   hubGeo.rotateZ(Math.PI / 2);
   geometries.push(sleeveGeo, collarGeo, plateGeo, hubGeo);
 
   [-1, 1].forEach((side) => {
     const sleeve = new THREE.Mesh(sleeveGeo, chromeMat);
-    sleeve.position.x = side * 0.82;
+    sleeve.position.x = side * 0.84;
     sleeve.castShadow = true;
     group.add(sleeve);
 
     const collar = new THREE.Mesh(collarGeo, chromeMat);
-    collar.position.x = side * 0.675;
+    collar.position.x = side * 0.715;
     group.add(collar);
 
     const plate = new THREE.Mesh(plateGeo, plateMat);
-    plate.position.x = side * 0.725;
+    plate.position.x = side * 0.76;
     plate.castShadow = true;
     plate.receiveShadow = true;
     group.add(plate);
 
     const hub = new THREE.Mesh(hubGeo, ringMat);
-    hub.position.x = side * 0.725;
+    hub.position.x = side * 0.76;
     group.add(hub);
   });
 
@@ -222,7 +154,7 @@ export function Exercise3DGlbViewer({
 
   const applyCameraResetRef = useRef<(() => void) | null>(null);
   const applySceneThemeRef = useRef<((dark: boolean) => void) | null>(null);
-  const updateColorsRef = useRef<((hl: boolean) => void) | null>(null);
+  const applyHighlightModeRef = useRef<((hl: boolean) => void) | null>(null);
 
   const [isDark, setIsDark] = useState(false);
   const [internalShowLegend, setInternalShowLegend] = useState(true);
@@ -252,7 +184,7 @@ export function Exercise3DGlbViewer({
 
   useEffect(() => {
     highlightRef.current = highlightMuscles;
-    updateColorsRef.current?.(highlightMuscles);
+    applyHighlightModeRef.current?.(highlightMuscles);
     if (!highlightMuscles && tensionBarRef.current) {
       tensionBarRef.current.style.width = '0%';
     }
@@ -299,8 +231,8 @@ export function Exercise3DGlbViewer({
     scene.background = (initialDark ? DARK_BG : LIGHT_BG).clone();
 
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
-    const defaultCamPos = new THREE.Vector3(2.25, 1.48, 2.55);
-    const defaultTarget = new THREE.Vector3(0, 0.92, -0.04);
+    const defaultCamPos = new THREE.Vector3(2.15, 1.42, 2.3);
+    const defaultTarget = new THREE.Vector3(0, 0.88, -0.15);
     camera.position.copy(defaultCamPos);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -330,7 +262,7 @@ export function Exercise3DGlbViewer({
     };
 
     // Iluminación de estudio de 3 puntos
-    const hemiLight = new THREE.HemisphereLight('#f8fafc', '#475569', 0.95);
+    const hemiLight = new THREE.HemisphereLight('#f8fafc', '#475569', 1.0);
     scene.add(hemiLight);
 
     const keyLight = new THREE.DirectionalLight('#ffffff', 1.45);
@@ -374,9 +306,8 @@ export function Exercise3DGlbViewer({
       ringMat.color.set(dark ? '#334155' : '#cbd5e1');
     };
 
-    const primarySet = new Set<AnatomicalMuscleId>(muscleProfile.primary);
-    const secondarySet = new Set<AnatomicalMuscleId>(muscleProfile.secondary);
-    const disposables: Array<{ dispose: () => void }> = [];
+    const disposableGeos = new Set<THREE.BufferGeometry>();
+    const disposableMats = new Set<THREE.Material>();
 
     let barbell: ReturnType<typeof buildOlympicBarbellGroup> | null = null;
     if (config.equipment === 'barbell_back_squat') {
@@ -415,19 +346,11 @@ export function Exercise3DGlbViewer({
         if (cancelled) return;
 
         loadedScene = baseGltf.scene;
-        const skinnedEntries: Array<{
-          geo: THREE.BufferGeometry;
-          regions: (AnatomicalMuscleId | null)[];
+        let bodySkinMaterial: THREE.Material | null = null;
+        const highlightMeshes: Array<{
+          mesh: THREE.Mesh;
+          highlightMaterial: THREE.Material;
         }> = [];
-
-        const modelMaterial = new THREE.MeshStandardMaterial({
-          color: '#ffffff',
-          vertexColors: true,
-          roughness: 0.56,
-          metalness: 0.08,
-          side: THREE.DoubleSide,
-        });
-        disposables.push(modelMaterial);
 
         loadedScene.traverse((obj) => {
           if ((obj as THREE.Mesh).isMesh) {
@@ -436,38 +359,47 @@ export function Exercise3DGlbViewer({
             mesh.receiveShadow = true;
             mesh.frustumCulled = false;
 
-            const geo = mesh.geometry;
-            const posAttr = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
-            if (posAttr) {
-              const regions: (AnatomicalMuscleId | null)[] = new Array(posAttr.count);
-              for (let i = 0; i < posAttr.count; i++) {
-                regions[i] = classifyVertexMuscle(
-                  posAttr.getX(i),
-                  posAttr.getY(i),
-                  posAttr.getZ(i),
-                );
-              }
-              geo.setAttribute(
-                'color',
-                new THREE.BufferAttribute(new Float32Array(posAttr.count * 3), 3),
-              );
-              skinnedEntries.push({ geo, regions });
+            if (mesh.geometry) {
+              disposableGeos.add(mesh.geometry);
             }
 
-            if (Array.isArray(mesh.material)) {
-              mesh.material.forEach((m) => m.dispose());
-            } else {
-              mesh.material?.dispose();
+            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            for (const mat of mats) {
+              if (!mat) continue;
+              disposableMats.add(mat);
+
+              if (mat.name === 'Eye_TransP') {
+                mat.depthWrite = false;
+              }
+              if (mat.name === 'Body_Low_SP_blinn1SG1') {
+                bodySkinMaterial = mat;
+              } else if (
+                !bodySkinMaterial &&
+                (mat as THREE.MeshStandardMaterial).map &&
+                !mat.name.startsWith('Muscle_')
+              ) {
+                bodySkinMaterial = mat;
+              }
             }
-            mesh.material = modelMaterial;
-            disposables.push(geo);
+
+            if (!Array.isArray(mesh.material) && mesh.material?.name?.startsWith('Muscle_')) {
+              highlightMeshes.push({ mesh, highlightMaterial: mesh.material });
+            }
           }
         });
 
-        applyRegionVertexColors(skinnedEntries, primarySet, secondarySet, highlightRef.current);
-        updateColorsRef.current = (hl: boolean) => {
-          applyRegionVertexColors(skinnedEntries, primarySet, secondarySet, hl);
+        const applyMuscleHighlightMode = (enabled: boolean) => {
+          for (const entry of highlightMeshes) {
+            if (enabled) {
+              entry.mesh.material = entry.highlightMaterial;
+            } else if (bodySkinMaterial) {
+              entry.mesh.material = bodySkinMaterial;
+            }
+          }
         };
+
+        applyHighlightModeRef.current = applyMuscleHighlightMode;
+        applyMuscleHighlightMode(highlightRef.current);
 
         scene.add(loadedScene);
 
@@ -514,7 +446,7 @@ export function Exercise3DGlbViewer({
         }
 
         const dur = Math.max(0.1, clipDurationRef.current);
-        const norm = ((action.time % dur) + dur) % dur / dur;
+        const norm = (((action.time % dur) + dur) % dur) / dur;
 
         if (tensionBarRef.current) {
           const tension = highlightRef.current
@@ -570,10 +502,11 @@ export function Exercise3DGlbViewer({
       window.removeEventListener('resize', handleResize);
       applyCameraResetRef.current = null;
       applySceneThemeRef.current = null;
-      updateColorsRef.current = null;
+      applyHighlightModeRef.current = null;
       mixerRef.current = null;
       if (barbell) barbell.dispose();
-      disposables.forEach((d) => d.dispose());
+      disposableGeos.forEach((g) => g.dispose());
+      disposableMats.forEach((m) => disposeMaterialAndTextures(m));
       shadowGeo.dispose();
       shadowMat.dispose();
       ringGeo.dispose();
@@ -618,7 +551,7 @@ export function Exercise3DGlbViewer({
         {loading && (
           <div className="absolute inset-0 bg-background/75 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-xs font-medium text-muted-foreground">
             <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
-            <span>Cargando maniquí anatómico 3D...</span>
+            <span>Cargando maniquí muscular 3D...</span>
           </div>
         )}
 

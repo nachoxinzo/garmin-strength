@@ -1,6 +1,6 @@
-export const BASE_MANNEQUIN_GLB_URL = '/models/base-mannequin.glb';
+export const BASE_MANNEQUIN_GLB_URL = '/models/base-mannequin-muscular.glb';
 export const BASE_MANNEQUIN_CREDIT =
-  'Modelo 3D: "Male Body Muscular System" por Ruslan Gadzhiev (Sketchfab) · CC BY 4.0';
+  'Modelo 3D: "Male Base Muscular Anatomy" por Harshit Prajapati (Sketchfab) · CC BY 4.0';
 
 export interface GlbExerciseConfig {
   animUrl: string;
@@ -12,7 +12,7 @@ export const GLB_EXERCISE_MANIFEST: Record<string, GlbExerciseConfig> = {
   squat_back_barbell: {
     animUrl: '/models/anim-squat_back_barbell.glb',
     equipment: 'barbell_back_squat',
-    badgeLabel: 'Modelo Anatómico 3D · Sentadilla GLB',
+    badgeLabel: 'Modelo Muscular 3D v2 · Sentadilla GLB',
   },
 };
 
