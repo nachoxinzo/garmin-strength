@@ -327,9 +327,19 @@ export function Exercise3DGlbViewer({
     let leftHandObj: THREE.Object3D | null = null;
     let rightHandObj: THREE.Object3D | null = null;
     let spine1Obj: THREE.Object3D | null = null;
+    let kneeUpLegObj: THREE.Object3D | null = null;
+    let kneeLegObj: THREE.Object3D | null = null;
+    let kneeFootObj: THREE.Object3D | null = null;
+
+    const kneeMorphTargets: Array<{ mesh: THREE.Mesh; idx: number }> = [];
 
     const leftHandWorld = new THREE.Vector3();
     const rightHandWorld = new THREE.Vector3();
+    const upLegWorld = new THREE.Vector3();
+    const legWorld = new THREE.Vector3();
+    const footWorld = new THREE.Vector3();
+    const vThigh = new THREE.Vector3();
+    const vShin = new THREE.Vector3();
     const barDir = new THREE.Vector3();
     const barMid = new THREE.Vector3();
     const xAxis = new THREE.Vector3(1, 0, 0);
@@ -385,6 +395,17 @@ export function Exercise3DGlbViewer({
             if (!Array.isArray(mesh.material) && mesh.material?.name?.startsWith('Muscle_')) {
               highlightMeshes.push({ mesh, highlightMaterial: mesh.material });
             }
+
+            if (
+              mesh.morphTargetDictionary &&
+              typeof mesh.morphTargetDictionary['knee_fold_fix'] === 'number' &&
+              mesh.morphTargetInfluences
+            ) {
+              kneeMorphTargets.push({
+                mesh,
+                idx: mesh.morphTargetDictionary['knee_fold_fix'],
+              });
+            }
           }
         });
 
@@ -406,6 +427,18 @@ export function Exercise3DGlbViewer({
         leftHandObj = loadedScene.getObjectByName('LeftHand') || null;
         rightHandObj = loadedScene.getObjectByName('RightHand') || null;
         spine1Obj = loadedScene.getObjectByName('Spine1') || null;
+        kneeUpLegObj =
+          loadedScene.getObjectByName('LeftUpLeg') ||
+          loadedScene.getObjectByName('RightUpLeg') ||
+          null;
+        kneeLegObj =
+          loadedScene.getObjectByName('LeftLeg') ||
+          loadedScene.getObjectByName('RightLeg') ||
+          null;
+        kneeFootObj =
+          loadedScene.getObjectByName('LeftFoot') ||
+          loadedScene.getObjectByName('RightFoot') ||
+          null;
 
         const clip = animGltf.animations[0];
         if (!clip) {
@@ -462,21 +495,41 @@ export function Exercise3DGlbViewer({
         }
       }
 
-      if (loadedScene && barbell) {
+      if (loadedScene) {
         loadedScene.updateMatrixWorld(true);
-        if (leftHandObj && rightHandObj) {
-          leftHandObj.getWorldPosition(leftHandWorld);
-          rightHandObj.getWorldPosition(rightHandWorld);
-          barMid.copy(leftHandWorld).add(rightHandWorld).multiplyScalar(0.5);
-          barDir.copy(rightHandWorld).sub(leftHandWorld);
-          if (barDir.lengthSq() > 0.0001) {
-            barDir.normalize();
-            barbell.group.quaternion.setFromUnitVectors(xAxis, barDir);
+
+        if (kneeMorphTargets.length > 0 && kneeUpLegObj && kneeLegObj && kneeFootObj) {
+          kneeUpLegObj.getWorldPosition(upLegWorld);
+          kneeLegObj.getWorldPosition(legWorld);
+          kneeFootObj.getWorldPosition(footWorld);
+          vThigh.copy(upLegWorld).sub(legWorld).normalize();
+          vShin.copy(footWorld).sub(legWorld).normalize();
+          const dot = THREE.MathUtils.clamp(vThigh.dot(vShin), -1, 1);
+          const kneeAngleDeg = Math.acos(dot) * (180 / Math.PI);
+          const t = THREE.MathUtils.clamp((160 - kneeAngleDeg) / (160 - 95), 0, 1);
+          const smoothWeight = t * t * (3 - 2 * t);
+          for (const entry of kneeMorphTargets) {
+            if (entry.mesh.morphTargetInfluences) {
+              entry.mesh.morphTargetInfluences[entry.idx] = smoothWeight;
+            }
           }
-          barbell.group.position.copy(barMid);
-        } else if (spine1Obj) {
-          spine1Obj.localToWorld(barMid.set(0, 0.16, -0.14));
-          barbell.group.position.copy(barMid);
+        }
+
+        if (barbell) {
+          if (leftHandObj && rightHandObj) {
+            leftHandObj.getWorldPosition(leftHandWorld);
+            rightHandObj.getWorldPosition(rightHandWorld);
+            barMid.copy(leftHandWorld).add(rightHandWorld).multiplyScalar(0.5);
+            barDir.copy(rightHandWorld).sub(leftHandWorld);
+            if (barDir.lengthSq() > 0.0001) {
+              barDir.normalize();
+              barbell.group.quaternion.setFromUnitVectors(xAxis, barDir);
+            }
+            barbell.group.position.copy(barMid);
+          } else if (spine1Obj) {
+            spine1Obj.localToWorld(barMid.set(0, 0.16, -0.14));
+            barbell.group.position.copy(barMid);
+          }
         }
       }
 
