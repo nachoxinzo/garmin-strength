@@ -1,18 +1,21 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Box,
   CheckCircle2,
   Eye,
   EyeOff,
   Gauge,
+  Layers,
   Pause,
   Play,
   RotateCcw,
   X
 } from 'lucide-react';
 import { CatalogExercise } from '@/lib/exercise-catalog';
+import { getGlbExerciseConfig } from '@/lib/glb-exercise-registry';
+import { Exercise3DGlbViewer } from './Exercise3DGlbViewer';
 import { Exercise3DViewer } from './Exercise3DViewer';
 
 interface Exercise3DModalProps {
@@ -33,6 +36,13 @@ export function Exercise3DModal({
   const [highlightMuscles, setHighlightMuscles] = useState(true);
   const [showLegend, setShowLegend] = useState(true);
   const [resetSignal, setResetSignal] = useState(0);
+  const [useGlbModel, setUseGlbModel] = useState(true);
+
+  const glbConfig = exercise ? getGlbExerciseConfig(exercise.id) : null;
+
+  useEffect(() => {
+    setUseGlbModel(true);
+  }, [exercise?.id]);
 
   if (!exercise) return null;
 
@@ -66,15 +76,28 @@ export function Exercise3DModal({
 
         {/* Lienzo 3D */}
         <div className="p-5 sm:p-6 space-y-4">
-          <Exercise3DViewer
-            exercise={exercise}
-            isPlaying={isPlaying}
-            speed={speed}
-            highlightMuscles={highlightMuscles}
-            resetSignal={resetSignal}
-            showLegend={showLegend}
-            onToggleLegend={() => setShowLegend((v) => !v)}
-          />
+          {glbConfig && useGlbModel ? (
+            <Exercise3DGlbViewer
+              exercise={exercise}
+              config={glbConfig}
+              isPlaying={isPlaying}
+              speed={speed}
+              highlightMuscles={highlightMuscles}
+              resetSignal={resetSignal}
+              showLegend={showLegend}
+              onToggleLegend={() => setShowLegend((v) => !v)}
+            />
+          ) : (
+            <Exercise3DViewer
+              exercise={exercise}
+              isPlaying={isPlaying}
+              speed={speed}
+              highlightMuscles={highlightMuscles}
+              resetSignal={resetSignal}
+              showLegend={showLegend}
+              onToggleLegend={() => setShowLegend((v) => !v)}
+            />
+          )}
 
           {/* Barra de Controles Interactivos */}
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -82,7 +105,7 @@ export function Exercise3DModal({
               <button
                 type="button"
                 onClick={() => setIsPlaying((p) => !p)}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98]"
+                className="min-h-[42px] px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98]"
               >
                 {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                 <span>{isPlaying ? 'Pausar' : 'Reproducir'}</span>
@@ -91,7 +114,7 @@ export function Exercise3DModal({
               <button
                 type="button"
                 onClick={() => setSpeed((s) => (s === 1 ? 0.5 : 1))}
-                className="min-h-[40px] px-3 py-2 rounded-lg bg-muted/50 hover:bg-muted border border-border/60 text-foreground text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98]"
+                className="min-h-[42px] px-3 py-2 rounded-lg bg-muted/50 hover:bg-muted border border-border/60 text-foreground text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98]"
               >
                 <Gauge className="w-3.5 h-3.5 text-blue-600" />
                 <span>Velocidad: {speed}x</span>
@@ -99,6 +122,21 @@ export function Exercise3DModal({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {glbConfig && (
+                <button
+                  type="button"
+                  onClick={() => setUseGlbModel((v) => !v)}
+                  aria-pressed={useGlbModel}
+                  className={`min-h-[42px] px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98] ${
+                    useGlbModel
+                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-muted/50 border-border/60 text-foreground'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>{useGlbModel ? 'Modelo GLB' : 'Visor Clásico'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setHighlightMuscles((h) => !h)}
