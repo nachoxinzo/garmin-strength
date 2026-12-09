@@ -78,11 +78,11 @@ function buildOlympicBarbellGroup(): {
   shaft.castShadow = true;
   group.add(shaft);
 
-  // Zonas moleteadas alineadas con las manos a ±0,42 m
-  const knurlGeo = new THREE.CylinderGeometry(0.0146, 0.0146, 0.22, 16);
+  // Zonas moleteadas alineadas con el agarre amplio a ±0,56 m (±0,58 m muñecas)
+  const knurlGeo = new THREE.CylinderGeometry(0.0146, 0.0146, 0.24, 16);
   knurlGeo.rotateZ(Math.PI / 2);
   geometries.push(knurlGeo);
-  [-0.42, 0.42].forEach((x) => {
+  [-0.56, 0.56].forEach((x) => {
     const knurl = new THREE.Mesh(knurlGeo, gripMat);
     knurl.position.x = x;
     group.add(knurl);
