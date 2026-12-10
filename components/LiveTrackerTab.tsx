@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
+  ArrowDownRight,
   Award,
   Bell,
   BellOff,
@@ -15,6 +16,7 @@ import {
   FileSpreadsheet,
   Flame,
   FolderOpen,
+  Link2,
   Maximize2,
   Minimize2,
   Pause,
@@ -31,8 +33,10 @@ import {
   Trash2,
   TrendingUp,
   Trophy,
+  Unlink,
   Volume2,
-  VolumeX
+  VolumeX,
+  X
 } from 'lucide-react';
 import { StrengthRoutine } from '@/lib/types';
 import { CatalogExercise, isTimedExercise } from '@/lib/exercise-catalog';
@@ -58,6 +62,14 @@ import {
   loadActiveLiveSession,
   saveActiveLiveSession,
 } from '@/lib/live-workout-storage';
+import {
+  buildSupersetMetaMap,
+  cleanupSingletonSupersets,
+  dissolveSupersetGroup,
+  evaluateSupersetPostSet,
+  togglePartnerInSuperset,
+  unlinkExerciseFromSuperset,
+} from '@/lib/live-supersets';
 import {
   buildLastSessionSetsMap,
   ExerciseLastSessionSets,
@@ -258,6 +270,15 @@ export function LiveTrackerTab({
   const [lockScreenAlertsEnabled, setLockScreenAlertsEnabled] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [editingRestExIndex, setEditingRestExIndex] = useState<number | null>(null);
+  const [editingSupersetBlockId, setEditingSupersetBlockId] = useState<string | null>(null);
+  const [supersetPrompt, setSupersetPrompt] = useState<{
+    nextBlockId: string;
+    nextExerciseName: string;
+    nextSlotLabel: string;
+    groupLabel: string;
+    roundNumber: number;
+    fallbackRestSeconds: number;
+  } | null>(null);
   const [swappingExIndex, setSwappingExIndex] = useState<number | null>(null);
   const [isAddExerciseModalOpen, setIsAddExerciseModalOpen] = useState(false);
   const [activeTimedSet, setActiveTimedSet] = useState<ActiveTimedSetState | null>(null);
@@ -267,6 +288,9 @@ export function LiveTrackerTab({
   const lastTimedBeepSecondRef = useRef<number | null>(null);
   const lastNotifSecondRef = useRef<number | null>(null);
   const finishCtaRef = useRef<HTMLDivElement | null>(null);
+  const exerciseCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const supersetMetaMap = useMemo(() => buildSupersetMetaMap(liveExercises), [liveExercises]);
 
   // Mantener pantalla encendida mientras el entreno está activo, en modo OLED o cronometrando plancha
   useWakeLock((isSessionActive && !isFinished) || (isRestRunning && isOledRestMode) || activeTimedSet !== null);
@@ -437,6 +461,73 @@ export function LiveTrackerTab({
     void clearRestNotifications();
   };
 
+  const launchRestTimer = (restSecs: number, label: string) => {
+    if (restSecs <= 0) return;
+    lastRestBeepSecondRef.current = null;
+    lastNotifSecondRef.current = restSecs;
+    setRestExerciseName(label);
+    setRestTotal(restSecs);
+    setRestRemaining(restSecs);
+    setRestEndsAtMs(Date.now() + restSecs * 1000);
+    setIsRestRunning(true);
+    startLockScreenMediaSession(label, restSecs, restSecs, stopRestTimer);
+    if (lockScreenAlertsEnabled) {
+      void showOrUpdateRestNotification({
+        exerciseName: label,
+        remainingSeconds: restSecs,
+        totalSeconds: restSecs,
+      });
+    }
+  };
+
+  const applyPostSetTiming = (
+    updatedExercises: LiveExerciseState[],
+    exIndex: number,
+    setIndex: number,
+    fallbackLabel: string,
+    fallbackRestSecs: number
+  ) => {
+    const targetExercise = updatedExercises[exIndex];
+    const isLastExerciseSet =
+      exIndex === updatedExercises.length - 1 &&
+      setIndex === (targetExercise?.sets.length ?? 0) - 1;
+    const remainingIncompleteOther = updatedExercises.some((ex, eIdx) =>
+      ex.sets.some((s, sIdx) => !(eIdx === exIndex && sIdx === setIndex) && !s.completed)
+    );
+    const completesFinalWorkoutSet = isLastExerciseSet || !remainingIncompleteOther;
+
+    if (completesFinalWorkoutSet) {
+      stopRestTimer();
+      setSupersetPrompt(null);
+      setTimeout(() => {
+        finishCtaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 80);
+      return;
+    }
+
+    const supersetDecision = evaluateSupersetPostSet(updatedExercises, exIndex, setIndex);
+    if (supersetDecision?.action === 'advance') {
+      stopRestTimer();
+      setSupersetPrompt({
+        nextBlockId: supersetDecision.nextBlockId,
+        nextExerciseName: supersetDecision.nextExerciseName,
+        nextSlotLabel: supersetDecision.nextSlotLabel,
+        groupLabel: supersetDecision.groupLabel,
+        roundNumber: supersetDecision.roundNumber,
+        fallbackRestSeconds: supersetDecision.fallbackRestSeconds,
+      });
+      return;
+    }
+
+    setSupersetPrompt(null);
+    if (supersetDecision?.action === 'rest') {
+      launchRestTimer(supersetDecision.restSeconds, supersetDecision.restLabel);
+      return;
+    }
+
+    launchRestTimer(fallbackRestSecs, fallbackLabel);
+  };
+
   // Tick del temporizador de descanso automático usando timestamp objetivo
   useEffect(() => {
     if (!isRestRunning || restEndsAtMs === null) return;
@@ -574,57 +665,31 @@ export function LiveTrackerTab({
 
     const finalSeconds = Math.max(1, Math.round(heldSeconds));
 
-    setLiveExercises((prev) =>
-      prev.map((ex, eIdx) => {
-        if (eIdx !== exIndex) return ex;
-        return {
-          ...ex,
-          sets: ex.sets.map((s, sIdx) =>
-            sIdx === setIndex
-              ? { ...s, reps: finalSeconds, completed: true, prType: undefined }
-              : s
-          ),
-        };
-      })
-    );
+    const updatedExercises = liveExercises.map((ex, eIdx) => {
+      if (eIdx !== exIndex) return ex;
+      return {
+        ...ex,
+        sets: ex.sets.map((s, sIdx) =>
+          sIdx === setIndex
+            ? { ...s, reps: finalSeconds, completed: true, prType: undefined }
+            : s
+        ),
+      };
+    });
+    setLiveExercises(updatedExercises);
 
     if (soundEnabled) {
       playRestBeep(1046, 0.3);
     }
     triggerVibration([150, 80, 200]);
 
-    const isLastExerciseSet =
-      exIndex === liveExercises.length - 1 && setIndex === targetExercise.sets.length - 1;
-    const remainingIncompleteOther = liveExercises.some((ex, eIdx) =>
-      ex.sets.some((s, sIdx) => !(eIdx === exIndex && sIdx === setIndex) && !s.completed)
+    applyPostSetTiming(
+      updatedExercises,
+      exIndex,
+      setIndex,
+      targetExercise.exercise.name,
+      targetExercise.restSeconds ?? 90
     );
-    const completesFinalWorkoutSet = isLastExerciseSet || !remainingIncompleteOther;
-
-    if (completesFinalWorkoutSet) {
-      stopRestTimer();
-      setTimeout(() => {
-        finishCtaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 80);
-    } else {
-      const restSecs = targetExercise.restSeconds ?? 90;
-      if (restSecs > 0) {
-        lastRestBeepSecondRef.current = null;
-        lastNotifSecondRef.current = restSecs;
-        setRestExerciseName(targetExercise.exercise.name);
-        setRestTotal(restSecs);
-        setRestRemaining(restSecs);
-        setRestEndsAtMs(Date.now() + restSecs * 1000);
-        setIsRestRunning(true);
-        startLockScreenMediaSession(targetExercise.exercise.name, restSecs, restSecs, stopRestTimer);
-        if (lockScreenAlertsEnabled) {
-          void showOrUpdateRestNotification({
-            exerciseName: targetExercise.exercise.name,
-            remainingSeconds: restSecs,
-            totalSeconds: restSecs,
-          });
-        }
-      }
-    }
   };
 
   // Tick de preparación (3-2-1) y cuenta atrás de ejercicios isométricos por tiempo (planchas)
@@ -804,6 +869,8 @@ export function LiveTrackerTab({
     setObjectiveReport(null);
     setGoogleHealthSync({ status: 'idle' });
     setPrToast(null);
+    setEditingSupersetBlockId(null);
+    setSupersetPrompt(null);
     setActiveRoutineMeta({ id: routine.id, name: routine.name });
     setLiveExercises(
       routine.blocks.map((block) => ({
@@ -894,19 +961,18 @@ export function LiveTrackerTab({
       }
     }
 
-    setLiveExercises((prev) =>
-      prev.map((ex, eIdx) => {
-        if (eIdx !== exIndex) return ex;
-        return {
-          ...ex,
-          sets: ex.sets.map((s, sIdx) =>
-            sIdx === setIndex
-              ? { ...s, completed: willComplete, prType: willComplete ? detectedPrType : undefined }
-              : s
-          ),
-        };
-      })
-    );
+    const updatedExercises = liveExercises.map((ex, eIdx) => {
+      if (eIdx !== exIndex) return ex;
+      return {
+        ...ex,
+        sets: ex.sets.map((s, sIdx) =>
+          sIdx === setIndex
+            ? { ...s, completed: willComplete, prType: willComplete ? detectedPrType : undefined }
+            : s
+        ),
+      };
+    });
+    setLiveExercises(updatedExercises);
 
     if (willComplete) {
       if (soundEnabled) {
@@ -915,39 +981,13 @@ export function LiveTrackerTab({
       }
       triggerVibration(detectedPrType ? [120, 60, 120, 60, 220] : [80]);
 
-      const isLastExerciseSet =
-        exIndex === liveExercises.length - 1 && setIndex === targetExercise.sets.length - 1;
-      const remainingIncompleteOther = liveExercises.some((ex, eIdx) =>
-        ex.sets.some((s, sIdx) => !(eIdx === exIndex && sIdx === setIndex) && !s.completed)
+      applyPostSetTiming(
+        updatedExercises,
+        exIndex,
+        setIndex,
+        targetExercise.exercise.name,
+        targetExercise.restSeconds ?? 90
       );
-      const completesFinalWorkoutSet = isLastExerciseSet || !remainingIncompleteOther;
-
-      if (completesFinalWorkoutSet) {
-        stopRestTimer();
-        setTimeout(() => {
-          finishCtaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 80);
-      } else {
-        // Lanzar descanso automáticamente al marcar la serie como realizada
-        const restSecs = targetExercise.restSeconds ?? 90;
-        if (restSecs > 0) {
-          lastRestBeepSecondRef.current = null;
-          lastNotifSecondRef.current = restSecs;
-          setRestExerciseName(targetExercise.exercise.name);
-          setRestTotal(restSecs);
-          setRestRemaining(restSecs);
-          setRestEndsAtMs(Date.now() + restSecs * 1000);
-          setIsRestRunning(true);
-          startLockScreenMediaSession(targetExercise.exercise.name, restSecs, restSecs, stopRestTimer);
-          if (lockScreenAlertsEnabled) {
-            void showOrUpdateRestNotification({
-              exerciseName: targetExercise.exercise.name,
-              remainingSeconds: restSecs,
-              totalSeconds: restSecs,
-            });
-          }
-        }
-      }
     }
   };
 
@@ -1125,6 +1165,25 @@ export function LiveTrackerTab({
     }
   };
 
+  const handleToggleSupersetPartner = (anchorBlockId: string, partnerBlockId: string) => {
+    setLiveExercises((prev) =>
+      togglePartnerInSuperset(prev, anchorBlockId, partnerBlockId, true)
+    );
+    setSupersetPrompt(null);
+  };
+
+  const handleUnlinkSuperset = (blockId: string) => {
+    setLiveExercises((prev) => unlinkExerciseFromSuperset(prev, blockId));
+    setEditingSupersetBlockId((prev) => (prev === blockId ? null : prev));
+    setSupersetPrompt((prev) => (prev?.nextBlockId === blockId ? null : prev));
+  };
+
+  const handleDissolveSuperset = (groupId: string) => {
+    setLiveExercises((prev) => dissolveSupersetGroup(prev, groupId));
+    setEditingSupersetBlockId(null);
+    setSupersetPrompt(null);
+  };
+
   const handleRemoveLiveExercise = (exIndex: number) => {
     if (liveExercises.length <= 1) return;
     const target = liveExercises[exIndex];
@@ -1138,7 +1197,11 @@ export function LiveTrackerTab({
       return;
     }
 
-    setLiveExercises((prev) => prev.filter((_, idx) => idx !== exIndex));
+    setLiveExercises((prev) =>
+      cleanupSingletonSupersets(prev.filter((_, idx) => idx !== exIndex))
+    );
+    setEditingSupersetBlockId((prev) => (prev === target.blockId ? null : prev));
+    setSupersetPrompt((prev) => (prev?.nextBlockId === target.blockId ? null : prev));
     if (onRemoveLiveExercise) {
       skipNextRoutineSyncRef.current = true;
       onRemoveLiveExercise(target.blockId);
@@ -1155,6 +1218,8 @@ export function LiveTrackerTab({
 
     clearActiveLiveSession();
     stopRestTimer();
+    setSupersetPrompt(null);
+    setEditingSupersetBlockId(null);
     setActiveTimedSet(null);
     lastTimedBeepSecondRef.current = null;
     setIsSessionActive(false);
@@ -1171,19 +1236,23 @@ export function LiveTrackerTab({
     let hardCount = 0;
     const completedLogsToPersist: DbWorkoutLog[] = [];
     const timedKeySet = new Set<string>();
+    const supersetLetterByRowKey = new Map<string, string>();
     const nowIso = new Date().toISOString();
 
     for (const ex of liveExercises) {
       const doneSets = ex.sets.filter((s) => s.completed && !s.isWarmup);
       if (doneSets.length === 0) continue;
       const timed = isTimedExercise(ex.exercise);
+      const exSupersetMeta = supersetMetaMap.get(ex.blockId);
 
       doneSets.forEach((s, sIdx) => {
         if (s.reps > 0) {
+          const rowKey = `${nowIso.slice(0, 10)}|${ex.exercise.name.trim().toLowerCase()}|${sIdx}`;
           if (timed) {
-            timedKeySet.add(
-              `${nowIso.slice(0, 10)}|${ex.exercise.name.trim().toLowerCase()}|${sIdx}`
-            );
+            timedKeySet.add(rowKey);
+          }
+          if (exSupersetMeta) {
+            supersetLetterByRowKey.set(rowKey, exSupersetMeta.letter);
           }
           completedLogsToPersist.push({
             workout_title: routine.name || 'Entreno en Vivo',
@@ -1274,9 +1343,11 @@ export function LiveTrackerTab({
               .trim()
               .toLowerCase()}|${r.set_index}`;
             const isTimedRow = timedKeySet.has(rowKey);
+            const supersetLetter = supersetLetterByRowKey.get(rowKey) || '';
+            const supersetCsvCell = supersetLetter ? `"${supersetLetter}"` : '';
             const repsVal = isTimedRow ? 0 : r.reps || 0;
             const durationVal = isTimedRow ? r.reps || 0 : '';
-            return `${t},${d},${d},"",${exName},,"",${r.set_index},"normal",${r.weight_kg || 0},${repsVal},,${durationVal},`;
+            return `${t},${d},${d},"",${exName},${supersetCsvCell},"",${r.set_index},"normal",${r.weight_kg || 0},${repsVal},,${durationVal},`;
           });
           const baseLines =
             currentCsv.trim().length > 0 ? currentCsv.trim().split(/\r?\n/) : [header];
@@ -1889,31 +1960,74 @@ export function LiveTrackerTab({
         {liveExercises.map((ex, exIndex) => {
           const prevRecord = history[ex.exercise.id];
           const completedInEx = ex.sets.filter((s) => s.completed).length;
+          const supersetMeta = supersetMetaMap.get(ex.blockId);
+          const isEditingSuperset = editingSupersetBlockId === ex.blockId && !isFinished;
 
           return (
             <div
               key={ex.blockId}
-              className="bg-card rounded-2xl border border-border/60 p-5 sm:p-6 saas-card space-y-4"
+              ref={(el) => {
+                exerciseCardRefs.current[ex.blockId] = el;
+              }}
+              className={`bg-card rounded-2xl border border-border/60 p-5 sm:p-6 saas-card space-y-4 ${
+                supersetMeta ? supersetMeta.theme.cardBorderLeft : ''
+              }`}
             >
               {/* Cabecera del Ejercicio */}
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200/70 text-[11px] font-bold">
                       {ex.exercise.muscleGroup}
                     </span>
                     <span className="text-xs font-semibold text-muted-foreground tabular-nums">
                       {completedInEx}/{ex.sets.length} series
                     </span>
-                    {ex.supersetGroupId && (
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200/70">
-                        Superserie
+                    {supersetMeta && (
+                      <span
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-md inline-flex items-center gap-1 ${supersetMeta.theme.badgeClass}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${supersetMeta.theme.dotClass}`} />
+                        <span>{supersetMeta.slotLabel}</span>
                       </span>
                     )}
                   </div>
-                  <h3 className="text-base sm:text-lg font-bold text-foreground">
-                    {exIndex + 1}. {ex.exercise.name}
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base sm:text-lg font-bold text-foreground">
+                      {exIndex + 1}. {ex.exercise.name}
+                    </h3>
+                    {!isFinished && liveExercises.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingRestExIndex(null);
+                          setEditingSupersetBlockId((prev) =>
+                            prev === ex.blockId ? null : ex.blockId
+                          );
+                        }}
+                        aria-expanded={isEditingSuperset}
+                        title={
+                          supersetMeta
+                            ? `Editar ${supersetMeta.groupLabel} (${supersetMeta.slotLabel})`
+                            : 'Vincular este ejercicio en superserie con otro'
+                        }
+                        className={`saas-btn min-h-[42px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
+                          isEditingSuperset
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                            : supersetMeta
+                              ? supersetMeta.theme.buttonActiveClass
+                              : 'bg-muted/50 hover:bg-indigo-500/10 hover:text-indigo-700 dark:hover:text-indigo-300 border-border/70 text-muted-foreground'
+                        }`}
+                      >
+                        <Link2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {supersetMeta
+                            ? `${supersetMeta.groupLabel} · ${supersetMeta.slotLabel}`
+                            : 'Superserie'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                   {notesMap[ex.exercise.id]?.setupNote && (
                     <p className="text-xs text-blue-700 bg-blue-50/70 border border-blue-200/60 px-2.5 py-1 rounded-lg inline-block">
                       Ajuste: {notesMap[ex.exercise.id].setupNote}
@@ -1956,9 +2070,10 @@ export function LiveTrackerTab({
 
                   <button
                     type="button"
-                    onClick={() =>
-                      setEditingRestExIndex((prev) => (prev === exIndex ? null : exIndex))
-                    }
+                    onClick={() => {
+                      setEditingSupersetBlockId(null);
+                      setEditingRestExIndex((prev) => (prev === exIndex ? null : exIndex));
+                    }}
                     aria-expanded={editingRestExIndex === exIndex}
                     aria-label="Modificar tiempo de descanso"
                     title="Modificar tiempo de descanso entre series"
@@ -1973,6 +2088,121 @@ export function LiveTrackerTab({
                   </button>
                 </div>
               </div>
+
+              {/* Selector Inline de Superserie (Vincular 2 o más ejercicios) */}
+              {isEditingSuperset && (
+                <div className="rounded-xl bg-muted/35 border border-border/70 p-3.5 space-y-3 animate-in fade-in duration-150">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 text-xs font-bold text-foreground">
+                        <Link2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                        <span>Vincular ejercicios en superserie</span>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground leading-snug">
+                        Marca 1 o más ejercicios para alternarlos en superserie o triserie. Se agruparán juntos automáticamente y el descanso saltará al completar la ronda.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingSupersetBlockId(null)}
+                      aria-label="Cerrar selector de superserie"
+                      className="min-h-[42px] min-w-[42px] inline-flex items-center justify-center rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                    {liveExercises.map((otherEx, otherIdx) => {
+                      if (otherEx.blockId === ex.blockId) return null;
+                      const otherMeta = supersetMetaMap.get(otherEx.blockId);
+                      const isLinkedToThis =
+                        Boolean(supersetMeta) &&
+                        otherMeta?.groupId === supersetMeta?.groupId;
+
+                      return (
+                        <button
+                          key={otherEx.blockId}
+                          type="button"
+                          onClick={() =>
+                            handleToggleSupersetPartner(ex.blockId, otherEx.blockId)
+                          }
+                          className={`saas-btn w-full min-h-[42px] px-3 py-2 rounded-lg border text-left flex items-center justify-between gap-2.5 transition-all ${
+                            isLinkedToThis
+                              ? 'bg-indigo-500/10 border-indigo-500/40 text-foreground'
+                              : 'bg-card hover:bg-accent border-border/70 text-foreground'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                isLinkedToThis
+                                  ? 'bg-indigo-600 border-indigo-600 text-white'
+                                  : 'border-border bg-background text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold truncate">
+                                {otherIdx + 1}. {otherEx.exercise.name}
+                              </div>
+                              <div className="text-[11px] text-muted-foreground">
+                                {otherEx.exercise.muscleGroup}
+                              </div>
+                            </div>
+                          </div>
+
+                          {isLinkedToThis && otherMeta ? (
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 ${otherMeta.theme.badgeClass}`}
+                            >
+                              {otherMeta.slotLabel}
+                            </span>
+                          ) : otherMeta ? (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-muted text-muted-foreground border border-border/60 shrink-0">
+                              En {otherMeta.groupLabel}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/50">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {supersetMeta && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleUnlinkSuperset(ex.blockId)}
+                            className="saas-btn min-h-[42px] px-3 py-1.5 rounded-lg bg-card hover:bg-accent border border-border/80 text-xs font-semibold text-foreground inline-flex items-center gap-1.5"
+                          >
+                            <Unlink className="w-3.5 h-3.5" />
+                            <span>Desvincular este</span>
+                          </button>
+                          {supersetMeta.memberCount > 2 && (
+                            <button
+                              type="button"
+                              onClick={() => handleDissolveSuperset(supersetMeta.groupId)}
+                              className="saas-btn min-h-[42px] px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-xs font-semibold text-rose-700 dark:text-rose-300"
+                            >
+                              Disolver {supersetMeta.groupLabel}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingSupersetBlockId(null)}
+                      className="saas-btn min-h-[42px] px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold ml-auto"
+                    >
+                      Listo
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Panel Inline de Modificación de Descanso */}
               {editingRestExIndex === exIndex && (
@@ -2493,6 +2723,69 @@ export function LiveTrackerTab({
               />
             </div>
           )}
+        </div>
+      )}
+
+      {/* Aviso Flotante: Siguiente ejercicio dentro de la Superserie */}
+      {!activeTimedSet && !isRestRunning && supersetPrompt && !isFinished && (
+        <div className="fixed bottom-4 left-4 right-4 z-40 max-w-md mx-auto bg-slate-900 text-white rounded-2xl p-4 shadow-2xl border border-indigo-500/50 animate-in fade-in slide-in-from-bottom-4 duration-200">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-indigo-500/20 border border-indigo-400/40 text-indigo-300 flex items-center justify-center shrink-0">
+                <Link2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-300">
+                  {supersetPrompt.groupLabel} · Ronda {supersetPrompt.roundNumber}
+                </div>
+                <div className="text-sm font-bold text-white truncate">
+                  Siguiente: {supersetPrompt.nextSlotLabel} · {supersetPrompt.nextExerciseName}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Pasa directo al compañero sin descansar aún
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSupersetPrompt(null)}
+              aria-label="Cerrar aviso de superserie"
+              className="min-h-[42px] min-w-[42px] -mr-1 -mt-1 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 mt-3">
+            <button
+              type="button"
+              onClick={() => {
+                exerciseCardRefs.current[supersetPrompt.nextBlockId]?.scrollIntoView({
+                  behavior: 'smooth',
+                  block: 'center',
+                });
+                setSupersetPrompt(null);
+              }}
+              className="min-h-[42px] flex-1 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+            >
+              <ArrowDownRight className="w-4 h-4" />
+              <span>Ir a {supersetPrompt.nextSlotLabel}</span>
+            </button>
+            {supersetPrompt.fallbackRestSeconds > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const { fallbackRestSeconds, groupLabel } = supersetPrompt;
+                  setSupersetPrompt(null);
+                  launchRestTimer(fallbackRestSeconds, groupLabel);
+                }}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 tabular-nums"
+              >
+                <Timer className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Descansar {supersetPrompt.fallbackRestSeconds}s</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
